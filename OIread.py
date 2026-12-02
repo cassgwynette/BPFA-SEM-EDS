@@ -1,0 +1,539 @@
+# -*- coding: utf-8 -*-
+"""
+Read raw EDS spectra from Oxford Instruments .h5oina files and export them as
+HyperSpy-compatible HDF5 (.hspy) files.
+
+Usage:
+    python OIread.py /path/to/folder [--output-dir /path/to/out] [--slice 1]
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+from pathlib import Path
+
+import h5py
+import hyperspy.api as hs
+import numpy as np
+
+
+def _scalar(dataset_or_val, default=None):
+    """Extract a Python scalar from an h5py Dataset, attribute, or value."""
+    if dataset_or_val is None:
+        return default
+    if isinstance(dataset_or_val, h5py.Dataset):
+        arr = np.asarray(dataset_or_val[()])
+    else:
+        arr = np.asarray(dataset_or_val)
+    if arr.size == 0:
+        return default
+    val = arr.reshape(-1)[0]
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    if isinstance(val, np.generic):
+        return val.item()
+    return val
+
+
+def _dataset_to_python(dataset: h5py.Dataset):
+    """Convert an HDF5 dataset to plain Python values (no NumPy scalars)."""
+    arr = np.asarray(dataset[()])
+
+    def convert(value):
+        if isinstance(value, bytes):
+            return value.decode("utf-8", errors="replace")
+        if isinstance(value, np.generic):
+            return value.item()
+        return value
+
+    if arr.ndim == 0 or arr.size == 1:
+        return convert(arr.reshape(-1)[0])
+    if arr.ndim == 1:
+        return [convert(value) for value in arr]
+    return [[convert(value) for value in row] for row in arr]
+
+
+def _read_tree(group: h5py.Group) -> dict:
+    """Recursively read an HDF5 group into a plain Python dictionary."""
+    out = {}
+    for key, obj in group.items():
+        if isinstance(obj, h5py.Group):
+            out[key] = _read_tree(obj)
+        elif isinstance(obj, h5py.Dataset):
+            out[key] = _dataset_to_python(obj)
+    return out
+
+
+def _prune_none(value):
+    """Remove None/empty values so the metadata tree stays clean."""
+    if isinstance(value, dict):
+        cleaned = {key: _prune_none(item) for key, item in value.items()}
+        return {key: item for key, item in cleaned.items() if item not in (None, "", [], {})}
+    if isinstance(value, list):
+        cleaned = [_prune_none(item) for item in value]
+        return [item for item in cleaned if item not in (None, "", [], {})]
+    return value
+
+
+def _mean_dataset(data_grp: h5py.Group, name: str):
+    """Return the mean of a per-pixel dataset (e.g. Live Time), or None."""
+    if name not in data_grp:
+        return None
+    obj = data_grp[name]
+    if not isinstance(obj, h5py.Dataset) or obj.size == 0:
+        return None
+    return float(np.nanmean(obj[()]))
+
+
+def _detector_name(hdr_grp: h5py.Group):
+    """Return the friendly detector name stored in Detector Type Id@Name."""
+    if "Detector Type Id" not in hdr_grp:
+        return None
+    name = hdr_grp["Detector Type Id"].attrs.get("Name")
+    return _scalar(name) if name is not None else None
+
+
+def _elements_from_window_integral(data_grp: h5py.Group):
+    """Return element symbols from the EDS Window Integral group, sorted by Z."""
+    if "Window Integral" not in data_grp:
+        return None
+    window_grp = data_grp["Window Integral"]
+    if not isinstance(window_grp, h5py.Group):
+        return None
+
+    elements = {}
+    for name, dataset in window_grp.items():
+        if not isinstance(dataset, h5py.Dataset):
+            continue
+        match = re.match(r"([A-Z][a-z]?)", name)
+        if not match:
+            continue
+        symbol = match.group(1)
+        atomic_number = _scalar(dataset.attrs.get("Atomic Number"), 999)
+        elements[symbol] = int(atomic_number)
+
+    if not elements:
+        return None
+    return [symbol for symbol, _ in sorted(elements.items(), key=lambda item: item[1])]
+
+
+def _split_iso_datetime(value):
+    """Split an ISO8601 acquisition date into HyperSpy General.date/time."""
+    if not value:
+        return None, None
+    text = str(value)
+    if "T" in text:
+        date_part, time_part = text.split("T", 1)
+        return date_part, time_part
+    return text, None
+
+
+def _find_eds_group(h5file: h5py.File, slice_name: str = "1") -> tuple[str, h5py.Group]:
+    """Locate the EDS group inside a slice (handles 'EDS', 'EDS1', etc.)."""
+    if slice_name not in h5file:
+        if "Index" in h5file:
+            idx_vals = np.asarray(h5file["Index"][()]).reshape(-1)
+            first = idx_vals[0]
+            slice_name = first.decode("utf-8") if isinstance(first, bytes) else str(first)
+        else:
+            slice_name = next(k for k, v in h5file.items() if isinstance(v, h5py.Group))
+
+    slice_grp = h5file[slice_name]
+    for key, obj in slice_grp.items():
+        if isinstance(obj, h5py.Group) and (key == "EDS" or key.startswith("EDS")):
+            return slice_name, obj
+
+    raise KeyError(f"No EDS group found under slice '{slice_name}'.")
+
+
+def _find_spectral_dataset(data_grp: h5py.Group, n_pixels: int) -> h5py.Dataset:
+    """Find the spectral dataset in EDS/Data whose leading dimension matches n_pixels."""
+    preferred_names = ("Spectrum", "Spectra", "Counts", "EDS Data", "Data", "Raw Data")
+    candidates = []
+
+    for name, obj in data_grp.items():
+        if not isinstance(obj, h5py.Dataset):
+            continue
+        if obj.ndim >= 2 and obj.shape[0] == n_pixels:
+            candidates.append((name, obj))
+
+    if not candidates:
+        available = {k: v.shape for k, v in data_grp.items() if isinstance(v, h5py.Dataset)}
+        raise ValueError(
+            f"No spectral dataset with {n_pixels} rows found in {data_grp.name}. "
+            f"Available datasets: {available}"
+        )
+
+    for pref in preferred_names:
+        for name, ds in candidates:
+            if pref.lower() in name.lower():
+                return ds
+
+    # Otherwise pick the candidate with the largest channel/column count.
+    return max(candidates, key=lambda item: int(np.prod(item[1].shape[1:])))[1]
+
+
+def _header_metadata(hdr_grp: h5py.Group) -> dict:
+    """Collect common EDS/header metadata from H5OINA datasets."""
+    wanted = {
+        "Acquisition Date": "acquisition_date",
+        "Project Label": "project_label",
+        "Project Notes": "project_notes",
+        "Project File": "project_file",
+        "Specimen Label": "specimen_label",
+        "Specimen Notes": "specimen_notes",
+        "Site Label": "site_label",
+        "Site Notes": "site_notes",
+        "Analysis Label": "analysis_label",
+        "Analysis Unique Identifier": "analysis_unique_identifier",
+        "Magnification": "magnification",
+        "Beam Voltage": "beam_energy_kV",
+        "Working Distance": "working_distance_mm",
+        "Scan Rotation": "scan_rotation_rad",
+        "Tilt Angle": "tilt_angle_rad",
+        "Tilt Axis": "tilt_axis_rad",
+        "X Cells": "x_cells",
+        "Y Cells": "y_cells",
+        "X Step": "x_step_um",
+        "Y Step": "y_step_um",
+        "Channel Width": "channel_width_eV",
+        "Start Channel": "start_channel_eV",
+        "Number Channels": "number_channels",
+        "Energy Range": "energy_range_keV",
+        "Process Time": "process_time",
+        "Number Frames": "number_frames",
+        "Detector Type Id": "detector_type_id",
+        "Detector Elevation": "detector_elevation_rad",
+        "Detector Azimuth": "detector_azimuth_rad",
+        "Detector Serial Number": "detector_serial_number",
+        "Processor Type": "processor_type",
+        "Window Type": "window_type",
+        "Binning": "binning",
+        "Strobe FWHM": "strobe_fwhm_eV",
+        "Strobe Area": "strobe_area_counts",
+        "Bounding Box Size": "bounding_box_size_um",
+        "Relative Offset": "relative_offset",
+        "Relative Size": "relative_size",
+        "Drift Correction": "drift_correction",
+    }
+
+    out = {}
+    for h5_name, meta_name in wanted.items():
+        if h5_name not in hdr_grp:
+            continue
+        obj = hdr_grp[h5_name]
+        if isinstance(obj, h5py.Dataset) and (obj.ndim == 0 or obj.size == 1):
+            out[meta_name] = _scalar(obj)
+        else:
+            out[meta_name] = _dataset_to_python(obj)
+
+    detector_name = _detector_name(hdr_grp)
+    if detector_name:
+        out["detector_name"] = detector_name
+
+    if "Stage Position" in hdr_grp and isinstance(hdr_grp["Stage Position"], h5py.Group):
+        out["stage_position"] = _read_tree(hdr_grp["Stage Position"])
+
+    return out
+
+
+def load_h5oina_eds_to_hyperspy(
+    h5oina_path: str | Path, slice_name: str = "1"
+) -> hs.signals.BaseSignal:
+    """Open an .h5oina file and build a calibrated HyperSpy EDS spectrum image."""
+    h5oina_path = Path(h5oina_path)
+
+    with h5py.File(h5oina_path, "r") as f:
+        resolved_slice, eds_grp = _find_eds_group(f, slice_name=slice_name)
+        hdr_grp = eds_grp["Header"]
+        data_grp = eds_grp["Data"]
+
+        x_cells = int(_scalar(hdr_grp.get("X Cells"), 1))
+        y_cells = int(_scalar(hdr_grp.get("Y Cells"), 1))
+        x_step = float(_scalar(hdr_grp.get("X Step"), 1.0))
+        y_step = float(_scalar(hdr_grp.get("Y Step"), 1.0))
+
+        # H5OINA spec: Start Channel and Channel Width in eV.
+        start_ev = float(_scalar(hdr_grp.get("Start Channel"), 0.0))
+        width_ev = float(_scalar(hdr_grp.get("Channel Width"), 10.0))
+
+        n_pixels = x_cells * y_cells
+        spec_ds = _find_spectral_dataset(data_grp, n_pixels=n_pixels)
+        raw_spec = spec_ds[()]
+        spectrum_name = spec_ds.name
+
+        # Reshape row-major (y * x_cells + x, ...) -> (y_cells, x_cells, ...)
+        channel_shape = raw_spec.shape[1:]
+        hypercube = raw_spec.reshape((y_cells, x_cells, *channel_shape))
+
+        hdr_meta = _header_metadata(hdr_grp)
+        elements = _elements_from_window_integral(data_grp)
+        live_time = _mean_dataset(data_grp, "Live Time")
+        real_time = _mean_dataset(data_grp, "Real Time")
+
+        azimuth_rad = hdr_meta.get("detector_azimuth_rad")
+        elevation_rad = hdr_meta.get("detector_elevation_rad")
+        tilt_rad = hdr_meta.get("tilt_angle_rad")
+        azimuth_deg = float(np.rad2deg(azimuth_rad)) if azimuth_rad is not None else None
+        elevation_deg = (
+            float(np.rad2deg(elevation_rad)) if elevation_rad is not None else None
+        )
+        tilt_deg = float(np.rad2deg(tilt_rad)) if tilt_rad is not None else None
+
+        date_str, time_str = _split_iso_datetime(hdr_meta.get("acquisition_date"))
+        notes = " | ".join(
+            value
+            for value in (
+                hdr_meta.get("project_notes"),
+                hdr_meta.get("specimen_notes"),
+                hdr_meta.get("site_notes"),
+            )
+            if value
+        ) or None
+        description = " / ".join(
+            value
+            for value in (
+                hdr_meta.get("specimen_label"),
+                hdr_meta.get("site_label"),
+                hdr_meta.get("analysis_label"),
+            )
+            if value
+        ) or None
+
+        nonzero = int(np.count_nonzero(raw_spec))
+        data_summary = {
+            "total_counts": int(raw_spec.sum()),
+            "max_counts": int(raw_spec.max()) if raw_spec.size else 0,
+            "nonzero_values": nonzero,
+            "nonzero_fraction": (
+                float(nonzero) / float(raw_spec.size) if raw_spec.size else 0.0
+            ),
+        }
+
+        metadata = {
+            "General": {
+                "title": hdr_meta.get("analysis_label") or h5oina_path.stem,
+                "original_filename": h5oina_path.name,
+                "date": date_str,
+                "time": time_str,
+                "notes": notes,
+            },
+            "Sample": {
+                "description": description,
+                "elements": elements,
+            },
+            "Acquisition_instrument": {
+                "SEM": {
+                    "beam_energy": hdr_meta.get("beam_energy_kV"),
+                    "working_distance": hdr_meta.get("working_distance_mm"),
+                    "magnification": hdr_meta.get("magnification"),
+                    "Detector": {
+                        "EDS": {
+                            "detector": hdr_meta.get("detector_name"),
+                            "detector_serial_number": hdr_meta.get(
+                                "detector_serial_number"
+                            ),
+                            "azimuth_angle": azimuth_deg,
+                            "elevation_angle": elevation_deg,
+                            "live_time": live_time,
+                            "real_time": real_time,
+                        }
+                    },
+                    "Stage": {"tilt_alpha": tilt_deg},
+                }
+            },
+            "Signal": {
+                "signal_type": "EDS_SEM",
+                "signal_origin": "experiment",
+                "quantity": "X-rays (counts)",
+            },
+            "H5OINA": {
+                "source": {
+                    "format": "h5oina",
+                    "file": str(h5oina_path),
+                    "filename": h5oina_path.name,
+                    "slice": resolved_slice,
+                    "eds_group": eds_grp.name,
+                    "spectrum_dataset": spectrum_name,
+                    "spectrum_shape": list(raw_spec.shape),
+                    "spectrum_dtype": str(raw_spec.dtype),
+                    "spectrum_compression": spec_ds.compression,
+                },
+                "data_summary": data_summary,
+                "header": _read_tree(hdr_grp),
+            },
+        }
+        metadata = _prune_none(metadata)
+
+    # HyperSpy signal with two navigation axes (y, x) and energy as signal axis.
+    sig = hs.signals.Signal1D(hypercube)
+    if sig.axes_manager.signal_dimension == 0:
+        raise ValueError(f"Expected a spectral signal axis for {h5oina_path}")
+
+    # axes_manager[i] follows display order; _axes preserves data-axis order.
+    axes = sig.axes_manager._axes
+    axes[0].name = "y"
+    axes[0].units = "um"
+    axes[0].scale = y_step
+    axes[0].offset = 0.0
+
+    axes[1].name = "x"
+    axes[1].units = "um"
+    axes[1].scale = x_step
+    axes[1].offset = 0.0
+
+    # Signal axis: energy in keV (HyperSpy EDS convention).
+    energy_axis = axes[-1]
+    energy_axis.name = "Energy"
+    energy_axis.units = "keV"
+    energy_axis.scale = width_ev / 1000.0
+    energy_axis.offset = start_ev / 1000.0
+
+    # Convert to the exspy EDSSEMSpectrum class, then merge the H5OINA metadata.
+    sig.set_signal_type("EDS_SEM")
+    sig.metadata.add_dictionary(metadata)
+
+    return sig
+
+
+def find_h5oina_files(folder: str | Path) -> list[Path]:
+    """Return all .h5oina files under folder, recursively, sorted."""
+    folder = Path(folder)
+    if not folder.exists():
+        raise FileNotFoundError(f"Folder not found: {folder}")
+    if not folder.is_dir():
+        raise NotADirectoryError(f"Not a directory: {folder}")
+    return sorted(p for p in folder.rglob("*.h5oina") if p.is_file())
+
+
+def output_path_for(input_path: Path, input_root: Path, output_dir: Path) -> Path:
+    """Build a mirrored .hspy output path for an input .h5oina file."""
+    try:
+        rel = input_path.relative_to(input_root)
+    except ValueError:
+        rel = Path(input_path.name)
+    return (output_dir / rel).with_suffix(".hspy")
+
+
+def process_h5oina_file(
+    input_path: Path,
+    input_root: Path,
+    output_dir: Path,
+    slice_name: str = "1",
+    overwrite: bool = False,
+) -> dict:
+    """Convert one .h5oina file to .hspy. Returns a status dict."""
+    out_path = output_path_for(input_path, input_root, output_dir)
+    result = {
+        "input": str(input_path),
+        "output": str(out_path),
+        "status": "ok",
+        "error": None,
+    }
+
+    if out_path.exists() and not overwrite:
+        result["status"] = "skipped"
+        result["error"] = "output exists (use --overwrite)"
+        return result
+
+    try:
+        signal = load_h5oina_eds_to_hyperspy(input_path, slice_name=slice_name)
+        summary = (
+            signal.metadata.as_dictionary()
+            .get("H5OINA", {})
+            .get("data_summary", {})
+        )
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        signal.save(str(out_path), overwrite=overwrite)
+        result["shape"] = tuple(int(x) for x in signal.data.shape)
+        result["dtype"] = str(signal.data.dtype)
+        result["total_counts"] = summary.get("total_counts")
+        result["max_counts"] = summary.get("max_counts")
+        result["nonzero_values"] = summary.get("nonzero_values")
+    except Exception as exc:  # noqa: BLE001 - report per-file failures
+        result["status"] = "error"
+        result["error"] = str(exc)
+
+    return result
+
+
+def process_folder(
+    folder: str | Path,
+    output_dir: str | Path | None = None,
+    slice_name: str = "1",
+    overwrite: bool = False,
+) -> list[dict]:
+    """Detect and convert all .h5oina files in a folder."""
+    folder = Path(folder)
+    output_dir = Path(output_dir) if output_dir is not None else folder
+    files = find_h5oina_files(folder)
+
+    if not files:
+        print(f"No .h5oina files found in {folder}")
+        return []
+
+    print(f"Found {len(files)} .h5oina file(s) in {folder}")
+    results = []
+    for path in files:
+        print(f"Processing: {path}")
+        res = process_h5oina_file(
+            path,
+            input_root=folder,
+            output_dir=output_dir,
+            slice_name=slice_name,
+            overwrite=overwrite,
+        )
+        results.append(res)
+        if res["status"] == "ok":
+            print(
+                f"  OK -> {res['output']} shape={res.get('shape')} "
+                f"dtype={res.get('dtype')} total_counts={res.get('total_counts')} "
+                f"max_counts={res.get('max_counts')}"
+            )
+            if res.get("total_counts") == 0:
+                print("  WARNING: the raw Spectrum dataset contains zero counts")
+        elif res["status"] == "skipped":
+            print(f"  SKIPPED -> {res['output']} ({res['error']})")
+        else:
+            print(f"  ERROR -> {res['error']}")
+
+    ok = sum(1 for r in results if r["status"] == "ok")
+    skipped = sum(1 for r in results if r["status"] == "skipped")
+    errors = sum(1 for r in results if r["status"] == "error")
+    print(f"Done. ok={ok} skipped={skipped} errors={errors}")
+    return results
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Convert raw EDS spectra from .h5oina files to HyperSpy .hspy files."
+    )
+    parser.add_argument("folder", help="Folder containing .h5oina files (searched recursively)")
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Directory to write .hspy files. Defaults to the input folder.",
+    )
+    parser.add_argument(
+        "--slice",
+        default="1",
+        help="Slice name to read from each .h5oina file (default: 1).",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Overwrite existing output files.",
+    )
+    args = parser.parse_args()
+
+    process_folder(
+        folder=args.folder,
+        output_dir=args.output_dir,
+        slice_name=args.slice,
+        overwrite=args.overwrite,
+    )
+
+
+if __name__ == "__main__":
+    main()
