@@ -5,6 +5,7 @@ HyperSpy-compatible HDF5 (.hspy) files.
 
 Usage:
     python OIread.py /path/to/folder [--output-dir /path/to/out] [--slice 1]
+                      [--overwrite] [--no-electron]
 """
 
 from __future__ import annotations
@@ -174,6 +175,105 @@ def _find_spectral_dataset(data_grp: h5py.Group, n_pixels: int) -> h5py.Dataset:
     return max(candidates, key=lambda item: int(np.prod(item[1].shape[1:])))[1]
 
 
+def _find_electron_image_group(
+    h5file: h5py.File, slice_name: str
+) -> h5py.Group | None:
+    """Locate the Electron Image group inside a slice, if present."""
+    if slice_name not in h5file:
+        return None
+    slice_grp = h5file[slice_name]
+    for key, obj in slice_grp.items():
+        if isinstance(obj, h5py.Group) and key.lower().startswith("electron image"):
+            return obj
+    return None
+
+
+def _find_electron_dataset(electron_grp: h5py.Group) -> h5py.Dataset | None:
+    """Return the largest image dataset under Electron Image/Data."""
+    data_grp = electron_grp.get("Data")
+    if not isinstance(data_grp, h5py.Group):
+        return None
+
+    candidates = []
+
+    def collect(group: h5py.Group) -> None:
+        for obj in group.values():
+            if isinstance(obj, h5py.Group):
+                collect(obj)
+            elif isinstance(obj, h5py.Dataset) and obj.ndim >= 1:
+                candidates.append(obj)
+
+    collect(data_grp)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda ds: int(ds.size))
+
+
+def _read_electron_image(
+    h5file: h5py.File, slice_name: str
+) -> tuple[np.ndarray | None, dict | None, dict | None]:
+    """Read the electron (SE) image as a calibrated 2D array.
+
+    Returns ``(data, header_metadata, source_info)`` or ``(None, None, None)``
+    when the file has no electron image.
+    """
+    electron_grp = _find_electron_image_group(h5file, slice_name)
+    if electron_grp is None:
+        return None, None, None
+
+    image_ds = _find_electron_dataset(electron_grp)
+    if image_ds is None:
+        return None, None, None
+
+    hdr_grp = electron_grp.get("Header")
+    hdr_meta = _header_metadata(hdr_grp) if isinstance(hdr_grp, h5py.Group) else {}
+
+    x_cells = int(_scalar(hdr_grp.get("X Cells"), 0)) if hdr_grp is not None else 0
+    y_cells = int(_scalar(hdr_grp.get("Y Cells"), 0)) if hdr_grp is not None else 0
+    flat = np.asarray(image_ds[()]).reshape(-1)
+
+    if x_cells > 0 and y_cells > 0 and flat.size == x_cells * y_cells:
+        data = flat.reshape((y_cells, x_cells))
+    else:
+        raise ValueError(
+            f"Electron image {image_ds.name} has {flat.size} pixels but the header "
+            f"reports {x_cells} x {y_cells} = {x_cells * y_cells}."
+        )
+
+    source_info = {
+        "format": "h5oina",
+        "file": str(h5file.filename),
+        "slice": slice_name,
+        "electron_group": electron_grp.name,
+        "electron_dataset": image_ds.name,
+        "electron_shape": list(data.shape),
+        "electron_dtype": str(image_ds.dtype),
+        "electron_compression": image_ds.compression,
+    }
+    return data, hdr_meta, source_info
+
+
+def _resize_to(data: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    """Resize a 2D image to ``shape`` (block mean, nearest-neighbour fallback)."""
+    target_y, target_x = int(shape[0]), int(shape[1])
+    src_y, src_x = data.shape
+
+    if (src_y, src_x) == (target_y, target_x):
+        return np.asarray(data)
+
+    if src_y % target_y == 0 and src_x % target_x == 0:
+        factor_y, factor_x = src_y // target_y, src_x // target_x
+        return (
+            np.asarray(data, dtype=np.float32)
+            .reshape(target_y, factor_y, target_x, factor_x)
+            .mean(axis=(1, 3))
+        )
+
+    y_idx = np.linspace(0, src_y - 1, target_y).round().astype(int)
+    x_idx = np.linspace(0, src_x - 1, target_x).round().astype(int)
+    return np.asarray(data)[np.ix_(y_idx, x_idx)]
+
+
 def _header_metadata(hdr_grp: h5py.Group) -> dict:
     """Collect common EDS/header metadata from H5OINA datasets."""
     wanted = {
@@ -239,9 +339,17 @@ def _header_metadata(hdr_grp: h5py.Group) -> dict:
 
 
 def load_h5oina_eds_to_hyperspy(
-    h5oina_path: str | Path, slice_name: str = "1"
+    h5oina_path: str | Path,
+    slice_name: str = "1",
+    attach_electron_navigator: bool = True,
 ) -> hs.signals.BaseSignal:
-    """Open an .h5oina file and build a calibrated HyperSpy EDS spectrum image."""
+    """Open an .h5oina file and build a calibrated HyperSpy EDS spectrum image.
+
+    When ``attach_electron_navigator`` is True and the file contains an electron
+    image, a binned copy is attached as the signal's navigator. The binned copy
+    is resized to the EDS navigation shape so HyperSpy can use it as the
+    clickable map; the full-resolution image is exported separately.
+    """
     h5oina_path = Path(h5oina_path)
 
     with h5py.File(h5oina_path, "r") as f:
@@ -268,6 +376,14 @@ def load_h5oina_eds_to_hyperspy(
         hypercube = raw_spec.reshape((y_cells, x_cells, *channel_shape))
 
         hdr_meta = _header_metadata(hdr_grp)
+
+        electron_data = None
+        if attach_electron_navigator:
+            try:
+                electron_data, _, _ = _read_electron_image(f, resolved_slice)
+            except Exception as exc:  # noqa: BLE001 - navigator is optional
+                print(f"  WARNING: could not read electron image: {exc}")
+
         elements = _elements_from_window_integral(data_grp)
         live_time = _mean_dataset(data_grp, "Live Time")
         real_time = _mean_dataset(data_grp, "Real Time")
@@ -394,7 +510,87 @@ def load_h5oina_eds_to_hyperspy(
     sig.set_signal_type("EDS_SEM")
     sig.metadata.add_dictionary(metadata)
 
+    if electron_data is not None:
+        # HyperSpy requires the navigator's shape to match the navigation
+        # shape, so the full-resolution electron image is binned down to the
+        # EDS pixel grid here. The full-resolution image is saved separately.
+        nav_data = _resize_to(electron_data, (y_cells, x_cells))
+        navigator = hs.signals.Signal2D(nav_data)
+        nav_axes = navigator.axes_manager._axes
+        nav_axes[0].name = "y"
+        nav_axes[0].units = "um"
+        nav_axes[0].scale = y_step
+        nav_axes[0].offset = 0.0
+        nav_axes[1].name = "x"
+        nav_axes[1].units = "um"
+        nav_axes[1].scale = x_step
+        nav_axes[1].offset = 0.0
+        navigator.metadata.General.title = "Electron image (navigator)"
+        sig.navigator = navigator
+
     return sig
+
+
+def load_h5oina_electron_image(
+    h5oina_path: str | Path, slice_name: str = "1"
+) -> hs.signals.Signal2D | None:
+    """Load the full-resolution electron (SE) image from an .h5oina file.
+
+    Returns ``None`` when the file does not contain an electron image.
+    """
+    h5oina_path = Path(h5oina_path)
+
+    with h5py.File(h5oina_path, "r") as f:
+        resolved_slice, _ = _find_eds_group(f, slice_name=slice_name)
+        data, hdr_meta, source_info = _read_electron_image(f, resolved_slice)
+
+    if data is None or hdr_meta is None or source_info is None:
+        return None
+
+    x_step = float(_scalar(hdr_meta.get("x_step_um"), 1.0))
+    y_step = float(_scalar(hdr_meta.get("y_step_um"), 1.0))
+    tilt_rad = hdr_meta.get("tilt_angle_rad")
+    tilt_deg = float(np.rad2deg(tilt_rad)) if tilt_rad is not None else None
+    date_str, time_str = _split_iso_datetime(hdr_meta.get("acquisition_date"))
+
+    signal = hs.signals.Signal2D(data)
+    axes = signal.axes_manager._axes
+    axes[0].name = "y"
+    axes[0].units = "um"
+    axes[0].scale = y_step
+    axes[0].offset = 0.0
+    axes[1].name = "x"
+    axes[1].units = "um"
+    axes[1].scale = x_step
+    axes[1].offset = 0.0
+
+    analysis_label = hdr_meta.get("analysis_label") or h5oina_path.stem
+    metadata = {
+        "General": {
+            "title": f"{analysis_label} (Electron Image)",
+            "original_filename": h5oina_path.name,
+            "date": date_str,
+            "time": time_str,
+        },
+        "Acquisition_instrument": {
+            "SEM": {
+                "beam_energy": hdr_meta.get("beam_energy_kV"),
+                "working_distance": hdr_meta.get("working_distance_mm"),
+                "magnification": hdr_meta.get("magnification"),
+                "Stage": {"tilt_alpha": tilt_deg},
+            }
+        },
+        "Signal": {
+            "signal_origin": "experiment",
+            "quantity": "Electron counts (SE)",
+        },
+        "H5OINA": {
+            "source": source_info,
+            "header": hdr_meta,
+        },
+    }
+    signal.metadata.add_dictionary(_prune_none(metadata))
+    return signal
 
 
 def find_h5oina_files(folder: str | Path) -> list[Path]:
@@ -416,20 +612,35 @@ def output_path_for(input_path: Path, input_root: Path, output_dir: Path) -> Pat
     return (output_dir / rel).with_suffix(".hspy")
 
 
+def electron_output_path(spectrum_output: Path) -> Path:
+    """Return the sibling path used for the full-resolution electron image."""
+    return spectrum_output.with_name(f"{spectrum_output.stem}_electron.hspy")
+
+
 def process_h5oina_file(
     input_path: Path,
     input_root: Path,
     output_dir: Path,
     slice_name: str = "1",
     overwrite: bool = False,
+    include_electron: bool = True,
 ) -> dict:
-    """Convert one .h5oina file to .hspy. Returns a status dict."""
+    """Convert one .h5oina file to .hspy. Returns a status dict.
+
+    The EDS spectrum image is always written. When ``include_electron`` is True
+    and the source contains an electron image, the full-resolution image is
+    written to a sibling ``*_electron.hspy`` file.
+    """
     out_path = output_path_for(input_path, input_root, output_dir)
     result = {
         "input": str(input_path),
         "output": str(out_path),
         "status": "ok",
         "error": None,
+        "electron_output": None,
+        "electron_status": None,
+        "electron_error": None,
+        "electron_shape": None,
     }
 
     if out_path.exists() and not overwrite:
@@ -438,7 +649,11 @@ def process_h5oina_file(
         return result
 
     try:
-        signal = load_h5oina_eds_to_hyperspy(input_path, slice_name=slice_name)
+        signal = load_h5oina_eds_to_hyperspy(
+            input_path,
+            slice_name=slice_name,
+            attach_electron_navigator=include_electron,
+        )
         summary = (
             signal.metadata.as_dictionary()
             .get("H5OINA", {})
@@ -451,9 +666,36 @@ def process_h5oina_file(
         result["total_counts"] = summary.get("total_counts")
         result["max_counts"] = summary.get("max_counts")
         result["nonzero_values"] = summary.get("nonzero_values")
+        result["has_navigator"] = signal.navigator is not None
     except Exception as exc:  # noqa: BLE001 - report per-file failures
         result["status"] = "error"
         result["error"] = str(exc)
+        return result
+
+    if include_electron:
+        electron_out = electron_output_path(out_path)
+        result["electron_output"] = str(electron_out)
+        if electron_out.exists() and not overwrite:
+            result["electron_status"] = "skipped"
+            result["electron_error"] = "output exists (use --overwrite)"
+        else:
+            try:
+                electron = load_h5oina_electron_image(
+                    input_path, slice_name=slice_name
+                )
+                if electron is None:
+                    result["electron_status"] = "missing"
+                    result["electron_output"] = None
+                else:
+                    electron_out.parent.mkdir(parents=True, exist_ok=True)
+                    electron.save(str(electron_out), overwrite=overwrite)
+                    result["electron_status"] = "ok"
+                    result["electron_shape"] = tuple(
+                        int(x) for x in electron.data.shape
+                    )
+            except Exception as exc:  # noqa: BLE001 - electron image is optional
+                result["electron_status"] = "error"
+                result["electron_error"] = str(exc)
 
     return result
 
@@ -463,6 +705,7 @@ def process_folder(
     output_dir: str | Path | None = None,
     slice_name: str = "1",
     overwrite: bool = False,
+    include_electron: bool = True,
 ) -> list[dict]:
     """Detect and convert all .h5oina files in a folder."""
     folder = Path(folder)
@@ -483,6 +726,7 @@ def process_folder(
             output_dir=output_dir,
             slice_name=slice_name,
             overwrite=overwrite,
+            include_electron=include_electron,
         )
         results.append(res)
         if res["status"] == "ok":
@@ -493,6 +737,22 @@ def process_folder(
             )
             if res.get("total_counts") == 0:
                 print("  WARNING: the raw Spectrum dataset contains zero counts")
+            if include_electron:
+                electron_status = res.get("electron_status")
+                if electron_status == "ok":
+                    print(
+                        f"  OK electron image -> {res['electron_output']} "
+                        f"shape={res.get('electron_shape')}"
+                    )
+                elif electron_status == "skipped":
+                    print(
+                        f"  SKIPPED electron image -> {res['electron_output']} "
+                        f"({res['electron_error']})"
+                    )
+                elif electron_status == "missing":
+                    print("  electron image: not present in source file")
+                elif electron_status == "error":
+                    print(f"  WARNING electron image -> {res['electron_error']}")
         elif res["status"] == "skipped":
             print(f"  SKIPPED -> {res['output']} ({res['error']})")
         else:
@@ -525,6 +785,14 @@ def main() -> None:
         action="store_true",
         help="Overwrite existing output files.",
     )
+    parser.add_argument(
+        "--no-electron",
+        action="store_true",
+        help=(
+            "Do not export the electron image or attach it as the EDS "
+            "navigator."
+        ),
+    )
     args = parser.parse_args()
 
     process_folder(
@@ -532,6 +800,7 @@ def main() -> None:
         output_dir=args.output_dir,
         slice_name=args.slice,
         overwrite=args.overwrite,
+        include_electron=not args.no_electron,
     )
 
 
