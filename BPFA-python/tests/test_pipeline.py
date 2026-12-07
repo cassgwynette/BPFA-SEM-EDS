@@ -35,12 +35,14 @@ def test_bpfa_gp_runs_and_shapes():
     miss = np.zeros(P, dtype=bool)
     R, _, _ = cov_matrix(np.arange(1, n_band + 1, dtype=float), 2.0, ps, miss)
 
-    A, S, Z, tao = bpfa_gp(X, Index, R, K=8, patch_size=ps, n_iter=3, rng=rng)
+    A, S, Z, tao, losses = bpfa_gp(X, Index, R, K=8, patch_size=ps, n_iter=3, rng=rng)
     assert A.shape == (P, 8)
     assert S.shape == (X.shape[1], 8)
     assert Z.shape == (X.shape[1], 8)
     assert Z.dtype == np.bool_ if hasattr(Z, "dtype") else True
     assert tao.shape == (8,)
+    assert losses.shape == (3,)
+    assert np.all(np.isfinite(losses))
     assert np.all(np.isfinite(A)) and np.all(np.isfinite(S))
 
 
@@ -79,7 +81,7 @@ def test_missing_band_gp_pipeline_runs():
     Xo, Io, MissIndex = missing_band(0.6, n_band, ps, X, Index, rng=rng)
     R, Ron, Rn = cov_matrix(wavelength, 4.0, ps, MissIndex)
 
-    A, S, Z, tao = bpfa_gp(Xo, Io, R, K=8, patch_size=ps, n_iter=5, rng=rng)
+    A, S, Z, tao, _losses = bpfa_gp(Xo, Io, R, K=8, patch_size=ps, n_iter=5, rng=rng)
     A_pre = gp_predict(A, R, Ron, Rn, tao, ps, 8)
 
     n_miss_rows = MissIndex.sum()

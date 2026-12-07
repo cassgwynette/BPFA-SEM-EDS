@@ -155,7 +155,7 @@ def run_demo(args):
         R, Ron, Rn = cov_matrix(wavelength, omega, patch_size, MissIndex)
 
         # Gibbs sampler on observed bands
-        A, S, Z, tao = bpfa_gp(
+        A, S, Z, tao, _losses = bpfa_gp(
             X_obs, Index_obs, R, K, patch_size, n_iter, rng=rng
         )
 

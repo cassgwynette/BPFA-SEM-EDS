@@ -10,6 +10,42 @@ MATLAB original: InpaintingOutput.m
 import numpy as np
 
 
+def _overlap_and_fold(
+    image_columns,
+    patch_size: int,
+    m: int,
+    n: int,
+    Itab: np.ndarray,
+    Jtab: np.ndarray,
+    rec_image: np.ndarray,
+    overlap_count: np.ndarray,
+    start_col: int = 0,
+    end_col: int | None = None,
+) -> None:
+    """Fold a range of patch columns into preallocated accumulators."""
+    n1_patch = rec_image.shape[2] * patch_size * patch_size
+    n3 = n1_patch // (patch_size * patch_size)
+    Ni = len(Itab)
+
+    if end_col is None:
+        end_col = image_columns.shape[1]
+
+    for local_col in range(end_col - start_col):
+        col = start_col + local_col
+        jj, ii = divmod(col, Ni)
+        i = int(Itab[ii])
+        j = int(Jtab[jj])
+
+        patch = (
+            image_columns[:, local_col]
+            .reshape(n3, patch_size, patch_size)
+            .transpose(2, 1, 0)
+        )
+
+        rec_image[i : i + patch_size, j : j + patch_size, :] += patch
+        overlap_count[i : i + patch_size, j : j + patch_size] += 1.0
+
+
 def inpainting_output(
     image: np.ndarray,
     patch_size: int,
@@ -52,26 +88,79 @@ def inpainting_output(
     in ``VectorizePatch``: the patch is shaped as
     ``(n3, patch_size, patch_size)`` before transposing back to
     ``(patch_size, patch_size, n3)``.
+
+    The overlap count is the same for every spectral channel, so it is stored
+    as a 2-D ``(m, n)`` array and broadcast over the band axis.  This is
+    numerically identical to the original full-cube count but uses far less
+    memory.
     """
     n1_patch = image.shape[0]
     n3 = n1_patch // (patch_size * patch_size)
 
     rec_image = np.zeros((m, n, n3), dtype=float)
-    overlap_count = np.zeros((m, n, n3), dtype=float)
+    overlap_count = np.zeros((m, n), dtype=float)
 
-    col = 0
-    for j in Jtab:
-        for i in Itab:
-            # Reshape from flat vector → (n3, patch_size, patch_size)
-            # then transpose back to (patch_size, patch_size, n3)
-            patch = image[:, col].reshape(n3, patch_size, patch_size).transpose(2, 1, 0)
-
-            rec_image[i : i + patch_size, j : j + patch_size, :] += patch
-            overlap_count[i : i + patch_size, j : j + patch_size, :] += 1.0
-            col += 1
+    _overlap_and_fold(
+        image, patch_size, m, n, Itab, Jtab, rec_image, overlap_count
+    )
 
     # Avoid division by zero (should not occur for a valid Itab/Jtab)
     overlap_count[overlap_count == 0] = 1.0
-    rec_image /= overlap_count
+    rec_image /= overlap_count[:, :, None]
+
+    return rec_image
+
+
+def inpainting_output_from_patches(
+    A: np.ndarray,
+    S: np.ndarray,
+    Z: np.ndarray,
+    patch_size: int,
+    m: int,
+    n: int,
+    Itab: np.ndarray,
+    Jtab: np.ndarray,
+    *,
+    chunk: int = 8192,
+    dtype: np.dtype | type = np.float64,
+) -> np.ndarray:
+    """Fold ``A @ (Z * S).T`` into an image without materialising it all.
+
+    This is the memory-efficient equivalent of::
+
+        im_hat = A @ (Z * S).T
+        rec = inpainting_output(im_hat, patch_size, m, n, Itab, Jtab)
+
+    The patch matrix is generated ``chunk`` columns at a time and accumulated
+    directly into the output image.  Results are identical to the dense path
+    (the columns are visited in the same order), but peak memory is
+    ``O(P * chunk + m * n * n3)`` instead of ``O(P * N_patches)``.
+    """
+    n3 = A.shape[0] // (patch_size * patch_size)
+    Ni = len(Itab)
+    Nj = len(Jtab)
+    N = Ni * Nj
+
+    rec_image = np.zeros((m, n, n3), dtype=dtype)
+    overlap_count = np.zeros((m, n), dtype=np.float64)
+
+    for start in range(0, N, chunk):
+        end = min(N, start + chunk)
+        block = A @ (Z[start:end] * S[start:end]).T
+        _overlap_and_fold(
+            block,
+            patch_size,
+            m,
+            n,
+            Itab,
+            Jtab,
+            rec_image,
+            overlap_count,
+            start_col=start,
+            end_col=end,
+        )
+
+    overlap_count[overlap_count == 0] = 1.0
+    rec_image /= overlap_count[:, :, None].astype(dtype, copy=False)
 
     return rec_image
