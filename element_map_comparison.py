@@ -31,8 +31,8 @@ import hyperspy.api as hs
 ELEMENTS = {
     "C": 0.277,
     "O": 0.525,
-    "Al": 1.487,
     "Si": 1.740,
+    "Al": 1.487,
 }
 
 # Half-width of the integration window around each line (keV).
@@ -96,17 +96,14 @@ def maps_from_file(path: str | Path, half_width: float = HALF_WIDTH_KEV):
     return maps, (offset, scale)
 
 
-def _shared_vmax(original: np.ndarray, reconstructed: np.ndarray) -> float:
-    """Robust shared upper colour limit for one element."""
-    vals = reconstructed[np.isfinite(reconstructed)]
+def _robust_vmax(data: np.ndarray, q: float = 99.5) -> float:
+    """Robust upper colour limit from positive/finite values."""
+    vals = data[np.isfinite(data)]
     vals = vals[vals > 0]
     if vals.size:
-        hi = float(np.percentile(vals, 99.5))
-    else:
-        hi = 0.0
-    orig_hi = float(np.nanmax(original)) if np.isfinite(original).any() else 0.0
-    vmax = max(hi, orig_hi)
-    return vmax if vmax > 0 else 1.0
+        return float(np.percentile(vals, q))
+    hi = float(np.nanmax(data)) if np.isfinite(data).any() else 0.0
+    return hi if hi > 0 else 1.0
 
 
 def make_figure(
@@ -115,28 +112,83 @@ def make_figure(
     output_path: str | Path,
     *,
     title: str | None = None,
-    gamma: float = 0.5,
+    gamma_original: float = 0.4,
+    gamma_reconstruction: float = 0.9,
     dpi: int = 200,
+    electron_image: np.ndarray | None = None,
+    gamma_electron: float = 0.6,
 ):
-    """Plot the four element maps for both cubes and save the figure."""
+    """Plot the four element maps for both cubes and save the figure.
+
+    The original and reconstructed maps use independent display normalisation.
+    The original EDS maps are extremely sparse (mostly 0/1 counts), so they need
+    a bright gamma to make isolated counts visible. The BPFA reconstruction is a
+    low-amplitude continuous field, so it uses a near-linear gamma and its own
+    robust vmax; otherwise it is washed out by the original's integer scale.
+    """
     elements = list(ELEMENTS)
-    fig, axes = plt.subplots(
-        2,
-        len(elements),
-        figsize=(4.0 * len(elements), 7.6),
-        constrained_layout=True,
-    )
+    n = len(elements)
+    if electron_image is not None:
+        fig = plt.figure(figsize=(4.2 * n + 3.6, 8.2))
+        gs = fig.add_gridspec(
+            2, n + 1, width_ratios=[1.3] + [1.0] * n, hspace=0.5, wspace=0.22
+        )
+        # Tight inset axes with the electron image's own aspect ratio, centred
+        # vertically in the first column (which spans both element rows).
+        _pos = gs[:, 0].get_position(fig)
+        _fig_w, _fig_h = fig.get_size_inches()
+        _img_aspect = electron_image.shape[1] / max(1, electron_image.shape[0])
+        _h_frac = _pos.width * (_fig_w / _fig_h) / _img_aspect
+        _y0 = _pos.y0 + max(0.0, (_pos.height - _h_frac) / 2.0)
+        ax_e = fig.add_axes([_pos.x0, _y0, _pos.width, _h_frac])
+        e_finite = electron_image[np.isfinite(electron_image)]
+        e_vmin = float(np.percentile(e_finite, 1)) if e_finite.size else 0.0
+        e_vmax = float(np.percentile(e_finite, 99.5)) if e_finite.size else 1.0
+        if e_vmax <= e_vmin:
+            e_vmax = e_vmin + 1.0
+        norm_e = PowerNorm(gamma=gamma_electron, vmin=e_vmin, vmax=e_vmax)
+        im_e = ax_e.imshow(
+            electron_image,
+            cmap="gray",
+            norm=norm_e,
+            origin="upper",
+            interpolation="nearest",
+            aspect="equal",
+        )
+        ax_e.set_title("Electron image\n(dictionary training)", fontsize=11)
+        ax_e.set_xticks([])
+        ax_e.set_yticks([])
+        cbar_e = fig.colorbar(im_e, ax=ax_e, location="right", fraction=0.05, pad=0.02)
+        cbar_e.set_label("electron counts (AU)", fontsize=8)
+        cbar_e.ax.tick_params(labelsize=7)
+        axes = [
+            [fig.add_subplot(gs[row, col + 1]) for col in range(n)] for row in range(2)
+        ]
+    else:
+        fig, axes_obj = plt.subplots(
+            2,
+            n,
+            figsize=(4.2 * n, 8.0),
+            constrained_layout=True,
+        )
+        axes = [[axes_obj[row, col] for col in range(n)] for row in range(2)]
 
     for col, name in enumerate(elements):
         orig = original_maps[name]
         rec = reconstructed_maps[name]
-        vmax = _shared_vmax(orig, rec)
-        norm = PowerNorm(gamma=gamma, vmin=0.0, vmax=vmax)
 
-        for row, (data, label) in enumerate(
-            ((orig, "Original"), (rec, "BPFA reconstruction"))
+        vmax_orig = _robust_vmax(orig, q=99.9)
+        vmax_rec = _robust_vmax(rec, q=99.5)
+        norm_orig = PowerNorm(gamma=gamma_original, vmin=0.0, vmax=vmax_orig)
+        norm_rec = PowerNorm(gamma=gamma_reconstruction, vmin=0.0, vmax=vmax_rec)
+
+        for row, (data, label, norm) in enumerate(
+            (
+                (orig, "Original", norm_orig),
+                (rec, "BPFA reconstruction", norm_rec),
+            )
         ):
-            ax = axes[row, col]
+            ax = axes[row][col]
             im = ax.imshow(
                 data,
                 cmap="inferno",
@@ -151,12 +203,11 @@ def make_figure(
                 f"{name} Kα ({ELEMENTS[name]:.3f} keV)\n{label}",
                 fontsize=11,
             )
-
-        cbar = fig.colorbar(
-            im, ax=axes[:, col], location="bottom", fraction=0.05, pad=0.02
-        )
-        cbar.set_label("integrated counts (AU)", fontsize=9)
-        cbar.ax.tick_params(labelsize=8)
+            cbar = fig.colorbar(
+                im, ax=ax, location="bottom", fraction=0.046, pad=0.03
+            )
+            cbar.set_label("integrated counts (AU)", fontsize=8)
+            cbar.ax.tick_params(labelsize=7)
 
     if title:
         fig.suptitle(title, fontsize=13)
@@ -164,6 +215,7 @@ def make_figure(
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output_path, dpi=dpi, bbox_inches="tight")
+    plt.close(fig)
     print(f"Saved {output_path}")
     return output_path
 
@@ -183,9 +235,30 @@ def main():
         default=HALF_WIDTH_KEV,
         help="Half-width of each integration window in keV (default: 0.05)",
     )
-    parser.add_argument("--gamma", type=float, default=0.5,
-                        help="PowerNorm gamma for display (default: 0.5)")
+    parser.add_argument(
+        "--gamma-original",
+        type=float,
+        default=0.4,
+        help="PowerNorm gamma for original sparse maps (default: 0.4)",
+    )
+    parser.add_argument(
+        "--gamma-reconstruction",
+        type=float,
+        default=0.9,
+        help="PowerNorm gamma for reconstructed maps (default: 0.9)",
+    )
     parser.add_argument("--dpi", type=int, default=200)
+    parser.add_argument(
+        "--electron-image",
+        default=None,
+        help="Optional associated electron image .hspy shown as a left panel.",
+    )
+    parser.add_argument(
+        "--gamma-electron",
+        type=float,
+        default=0.6,
+        help="PowerNorm gamma for the electron image (default: 0.6)",
+    )
     args = parser.parse_args()
 
     print("Computing element maps for the original cube ...")
@@ -200,17 +273,39 @@ def main():
             f"reconstruction sum={r.sum():10.1f} max={r.max():6.3g}"
         )
 
+    electron_image = None
+    if args.electron_image:
+        print(f"Loading electron image {args.electron_image} ...")
+        e_signal = hs.load(str(args.electron_image))
+        electron_image = np.asarray(e_signal.data, dtype=np.float64)
+        del e_signal
+        if electron_image.ndim == 3 and electron_image.shape[-1] == 1:
+            electron_image = electron_image[:, :, 0]
+        if electron_image.ndim != 2:
+            raise ValueError(
+                f"Expected a 2D electron image, got shape {electron_image.shape}."
+            )
+        print(
+            f"Electron image shape={electron_image.shape} "
+            f"min={electron_image.min():.6g} max={electron_image.max():.6g}"
+        )
+
     title = (
         "SEM-EDS element maps: original vs BPFA reconstruction\n"
         f"{Path(args.original).stem}"
     )
+    if electron_image is not None:
+        title += "\n(dictionary learned from electron image, BPFA-improve)"
     make_figure(
         orig_maps,
         rec_maps,
         args.output,
         title=title,
-        gamma=args.gamma,
+        gamma_original=args.gamma_original,
+        gamma_reconstruction=args.gamma_reconstruction,
         dpi=args.dpi,
+        electron_image=electron_image,
+        gamma_electron=args.gamma_electron,
     )
 
 

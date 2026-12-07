@@ -42,6 +42,8 @@ def _bpfa_gp_dense(
     patch_size: int,
     n_iter: int,
     rng: np.random.Generator | None = None,
+    *,
+    fixed_A: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Original dense Gibbs sampler (reference implementation)."""
     if rng is None:
@@ -64,7 +66,12 @@ def _bpfa_gp_dense(
     # -----------------------------------------------------------------
     # Initialisation
     # -----------------------------------------------------------------
-    A = rng.standard_normal((P, K))          # (P, K)  dictionary
+    if fixed_A is not None:
+        A = np.asarray(fixed_A, dtype=float).copy()
+        if A.shape != (P, K):
+            raise ValueError(f"fixed_A must have shape {(P, K)}, got {A.shape}.")
+    else:
+        A = rng.standard_normal((P, K))      # (P, K)  dictionary
     S = rng.standard_normal((N, K))          # (N, K)  coefficients
     Z = np.zeros((N, K), dtype=bool)         # (N, K)  usage indicators
     Pi = np.ones(K)                          # (K,)    inclusion probs
@@ -95,38 +102,39 @@ def _bpfa_gp_dense(
         # -----------------------------------------------------------------
         # Sample A  (dictionary atoms)
         # -----------------------------------------------------------------
-        for j in range(K):
-            z_j = Z[:, j]  # boolean vector, length N
-            nz = z_j.sum()
+        if fixed_A is None:
+            for j in range(K):
+                z_j = Z[:, j]  # boolean vector, length N
+                nz = z_j.sum()
 
-            if nz:
-                # Add back contribution of atom j to X_k
-                X_k[:, z_j] += _sparse_rank1(Index_dense[:, z_j], A[:, j], S[z_j, j])
+                if nz:
+                    # Add back contribution of atom j to X_k
+                    X_k[:, z_j] += _sparse_rank1(Index_dense[:, z_j], A[:, j], S[z_j, j])
 
-                # Posterior covariance of A_j (block-structured)
-                # sig_A = P * RR * tao_j + diag( phi * Index[:,z_j] @ S[z_j,j]^2 )
-                s_sq = S[z_j, j] ** 2  # (nz,)
-                diag_val = phi * (Index_dense[:, z_j] * s_sq[None, :]).sum(axis=1)  # (P,)
-                mu_data = X_k[:, z_j] @ S[z_j, j]
-            else:
-                # No patch uses this atom: sample from the prior
-                diag_val = np.zeros(P)
-                mu_data = np.zeros(P)
+                    # Posterior covariance of A_j (block-structured)
+                    # sig_A = P * RR * tao_j + diag( phi * Index[:,z_j] @ S[z_j,j]^2 )
+                    s_sq = S[z_j, j] ** 2  # (nz,)
+                    diag_val = phi * (Index_dense[:, z_j] * s_sq[None, :]).sum(axis=1)  # (P,)
+                    mu_data = X_k[:, z_j] @ S[z_j, j]
+                else:
+                    # No patch uses this atom: sample from the prior
+                    diag_val = np.zeros(P)
+                    mu_data = np.zeros(P)
 
-            sig_A = P * RR * tao[j] + np.diag(diag_val)
-            sig_A = blockinv(sig_A, patch_size)
+                sig_A = P * RR * tao[j] + np.diag(diag_val)
+                sig_A = blockinv(sig_A, patch_size)
 
-            # Posterior mean
-            mu_A = phi * sig_A @ mu_data
+                # Posterior mean
+                mu_A = phi * sig_A @ mu_data
 
-            # Sample via Cholesky: A_j ~ N(mu_A, sig_A)
-            # blockchol returns upper factor U; U.T @ eps + mu gives the sample
-            U = blockchol(sig_A, patch_size)
-            A[:, j] = U.T @ rng.standard_normal(P) + mu_A
+                # Sample via Cholesky: A_j ~ N(mu_A, sig_A)
+                # blockchol returns upper factor U; U.T @ eps + mu gives the sample
+                U = blockchol(sig_A, patch_size)
+                A[:, j] = U.T @ rng.standard_normal(P) + mu_A
 
-            if nz:
-                # Remove new contribution from X_k
-                X_k[:, z_j] -= _sparse_rank1(Index_dense[:, z_j], A[:, j], S[z_j, j])
+                if nz:
+                    # Remove new contribution from X_k
+                    X_k[:, z_j] -= _sparse_rank1(Index_dense[:, z_j], A[:, j], S[z_j, j])
 
         # -----------------------------------------------------------------
         # Sample Z  (binary usage indicators)
@@ -299,6 +307,8 @@ def _bpfa_gp_sparse(
     patch_size: int,
     n_iter: int,
     rng: np.random.Generator | None = None,
+    *,
+    fixed_A: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Memory-efficient Gibbs sampler operating only on observed entries."""
     if rng is None:
@@ -323,7 +333,12 @@ def _bpfa_gp_sparse(
     # -----------------------------------------------------------------
     # Initialisation
     # -----------------------------------------------------------------
-    A = rng.standard_normal((P, K))
+    if fixed_A is not None:
+        A = np.asarray(fixed_A, dtype=float).copy()
+        if A.shape != (P, K):
+            raise ValueError(f"fixed_A must have shape {(P, K)}, got {A.shape}.")
+    else:
+        A = rng.standard_normal((P, K))
     S = rng.standard_normal((N, K))
     Z = np.zeros((N, K), dtype=bool)
     Pi = np.ones(K)
@@ -347,36 +362,37 @@ def _bpfa_gp_sparse(
         # -----------------------------------------------------------------
         # Sample A  (dictionary atoms)
         # -----------------------------------------------------------------
-        for j in range(K):
-            z_j = Z[:, j]
-            zc = z_j[cols]
-            Aj = A[:, j]
-            Sj = S[:, j]
+        if fixed_A is None:
+            for j in range(K):
+                z_j = Z[:, j]
+                zc = z_j[cols]
+                Aj = A[:, j]
+                Sj = S[:, j]
 
-            if z_j.any():
-                # Add back contribution of atom j to the residual.
-                res[zc] += Aj[rows[zc]] * Sj[cols[zc]]
+                if z_j.any():
+                    # Add back contribution of atom j to the residual.
+                    res[zc] += Aj[rows[zc]] * Sj[cols[zc]]
 
-                w = Sj[cols[zc]]
-                diag_val = phi * np.bincount(
-                    rows[zc], weights=w * w, minlength=P
-                )
-                mu_data = np.bincount(
-                    rows[zc], weights=res[zc] * w, minlength=P
-                )
-            else:
-                diag_val = np.zeros(P)
-                mu_data = np.zeros(P)
+                    w = Sj[cols[zc]]
+                    diag_val = phi * np.bincount(
+                        rows[zc], weights=w * w, minlength=P
+                    )
+                    mu_data = np.bincount(
+                        rows[zc], weights=res[zc] * w, minlength=P
+                    )
+                else:
+                    diag_val = np.zeros(P)
+                    mu_data = np.zeros(P)
 
-            sig_A = P * RR * tao[j] + np.diag(diag_val)
-            sig_A = blockinv(sig_A, patch_size)
+                sig_A = P * RR * tao[j] + np.diag(diag_val)
+                sig_A = blockinv(sig_A, patch_size)
 
-            mu_A = phi * sig_A @ mu_data
-            U = blockchol(sig_A, patch_size)
-            A[:, j] = U.T @ rng.standard_normal(P) + mu_A
+                mu_A = phi * sig_A @ mu_data
+                U = blockchol(sig_A, patch_size)
+                A[:, j] = U.T @ rng.standard_normal(P) + mu_A
 
-            if z_j.any():
-                res[zc] -= Aj[rows[zc]] * Sj[cols[zc]]
+                if z_j.any():
+                    res[zc] -= Aj[rows[zc]] * Sj[cols[zc]]
 
         # -----------------------------------------------------------------
         # Sample Z  (binary usage indicators)
@@ -494,6 +510,7 @@ def bpfa_gp(
     rng: np.random.Generator | None = None,
     *,
     method: str | None = None,
+    fixed_A: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Gibbs sampler for GP-BPFA.
 
@@ -568,11 +585,11 @@ def bpfa_gp(
     if method == "sparse":
         if not sp.issparse(Index):
             Index = sp.csc_matrix(np.asarray(Index, dtype=bool))
-        return _bpfa_gp_sparse(X, Index, R, K, patch_size, n_iter, rng=rng)
+        return _bpfa_gp_sparse(X, Index, R, K, patch_size, n_iter, rng=rng, fixed_A=fixed_A)
 
     if method == "dense":
         if sp.issparse(X):
             X = np.asarray(X.todense())
-        return _bpfa_gp_dense(X, Index, R, K, patch_size, n_iter, rng=rng)
+        return _bpfa_gp_dense(X, Index, R, K, patch_size, n_iter, rng=rng, fixed_A=fixed_A)
 
     raise ValueError(f"method must be 'dense' or 'sparse', got {method!r}.")

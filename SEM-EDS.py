@@ -19,6 +19,7 @@ import sys
 
 import hyperspy.api as hs
 import numpy as np
+import scipy.sparse as sp
 
 # Allow running from the repository root without installing BPFA-python as a package.
 REPO_ROOT = Path(__file__).resolve().parent
@@ -27,6 +28,8 @@ if str(BPFA_PYTHON) not in sys.path:
     sys.path.insert(0, str(BPFA_PYTHON))
 
 from bpfa import bpfa  # noqa: E402
+from bpfa.bpfa_gp import bpfa_gp as _reference_bpfa_gp  # noqa: E402
+from bpfa.cov_matrix import cov_matrix  # noqa: E402
 
 
 def load_sem_eds_hspy(path: str | Path):
@@ -114,6 +117,20 @@ def bpfa_reconstruct_sem_eds(
     )
 
 
+def load_electron_image(path: str | Path) -> np.ndarray:
+    """Load an associated electron image as a 2D float32 array."""
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"Electron image not found: {path}")
+    signal = hs.load(str(path))
+    image = np.asarray(signal.data)
+    if image.ndim != 2:
+        raise ValueError(
+            f"Expected a 2D electron image, got shape {image.shape} from {path}."
+        )
+    return image.astype(np.float32, copy=False)
+
+
 def _observed_stats(cube: np.ndarray, mask: np.ndarray | None) -> tuple[int, float]:
     """Count observed entries without allocating a full boolean cube.
 
@@ -150,6 +167,132 @@ def _observed_stats(cube: np.ndarray, mask: np.ndarray | None) -> tuple[int, flo
     return count, (count / total if total else 0.0)
 
 
+def _load_fast_bpfa():
+    """Import the BPFA-improve (``bpfa_fast``) callables, adding its path."""
+    improve = REPO_ROOT / "BPFA-improve"
+    if str(improve) not in sys.path:
+        sys.path.insert(0, str(improve))
+    import bpfa_fast
+
+    return bpfa_fast.bpfa, bpfa_fast.bpfa_gp
+
+
+def _bin_electron_to_shape(electron: np.ndarray, target_shape) -> np.ndarray:
+    """Block-average an electron image down to the EDS navigation shape.
+
+    The electron image may be acquired at a finer pixel size than the EDS map
+    (e.g. exactly 2x2 electron pixels per EDS pixel).  Integer-factor
+    mismatches are resolved by block averaging; anything else is an error.
+    """
+    electron = np.asarray(electron)
+    target_shape = tuple(int(x) for x in target_shape)
+    if electron.shape == target_shape:
+        return electron
+    if electron.ndim != 2 or len(target_shape) != 2:
+        raise ValueError(
+            f"Cannot bin electron image shape {electron.shape} to {target_shape}."
+        )
+    if electron.shape[0] % target_shape[0] or electron.shape[1] % target_shape[1]:
+        raise ValueError(
+            "Electron image spatial shape must equal or be an integer multiple "
+            f"of the EDS navigation shape {target_shape}, got {electron.shape}."
+        )
+    fy = electron.shape[0] // target_shape[0]
+    fx = electron.shape[1] // target_shape[1]
+    if fy == 1 and fx == 1:
+        return electron
+    h, w = target_shape
+    return electron[: h * fy, : w * fx].reshape(h, fy, w, fx).mean(axis=(1, 3))
+
+
+def _active_patch_origins(ys, xs, n1, n2, patch_size):
+    """Unique patch origins covering any of the observed voxels ``(ys, xs)``."""
+    offs = np.arange(patch_size)
+    oy = np.broadcast_to(
+        (ys[:, None] - offs[None, :])[:, :, None], (ys.size, patch_size, patch_size)
+    ).ravel()
+    ox = np.broadcast_to(
+        (xs[:, None] - offs[None, :])[:, None, :], (ys.size, patch_size, patch_size)
+    ).ravel()
+    valid = (
+        (oy >= 0)
+        & (oy <= n1 - patch_size)
+        & (ox >= 0)
+        & (ox <= n2 - patch_size)
+    )
+    oy, ox = oy[valid], ox[valid]
+    width = n2 - patch_size + 1
+    codes = np.unique(oy.astype(np.int64) * width + ox.astype(np.int64))
+    return (codes // width).astype(np.int64), (codes % width).astype(np.int64)
+
+
+def _reconstruct_single_band_active(
+    band_data, provided_mask, A_spatial, patch_size, n_iter, rng, gp_fn, R_single
+):
+    """Reconstruct one EDS channel with a fixed spatial dictionary.
+
+    Only patches containing at least one observed voxel in this channel are
+    passed to the Gibbs sampler (all other patches would be prior draws and
+    reconstruct to zero under the sparse usage prior).  This makes the
+    per-channel fixed-dictionary reconstruction tractable for a 1024-channel
+    cube: most channels touch only a few hundred patches.
+
+    Returns ``(band_reconstruction, losses)``.
+    """
+    band_data = np.asarray(band_data)
+    n1, n2 = band_data.shape
+    ps = int(patch_size)
+    if provided_mask is None:
+        ys, xs = np.nonzero(band_data)
+        if ys.size:
+            vals = band_data[ys, xs]
+            keep = np.isfinite(vals) & (vals != 0)
+            ys, xs = ys[keep], xs[keep]
+    else:
+        ys, xs = np.nonzero(np.asarray(provided_mask, dtype=bool))
+    if ys.size == 0:
+        return np.zeros((n1, n2), dtype=np.float32), np.empty(0, dtype=float)
+
+    Oy, Ox = _active_patch_origins(ys, xs, n1, n2, ps)
+    n_active = int(Oy.size)
+    p_s = ps * ps
+    # Spatial layout matches vectorize_patch: index s = dj*ps + di.
+    di = np.arange(p_s) % ps
+    dj = np.arange(p_s) // ps
+    yy = Oy[:, None] + di[None, :]
+    xx = Ox[:, None] + dj[None, :]
+    gathered = band_data[yy, xx]
+    if provided_mask is None:
+        obs = np.isfinite(gathered) & (gathered != 0)
+    else:
+        obs = np.asarray(provided_mask, dtype=bool)[yy, xx]
+
+    p_idx, s_idx = np.nonzero(obs)
+    vals = np.asarray(gathered[obs], dtype=np.float64)
+    Xsp = sp.coo_matrix(
+        (vals, (s_idx, p_idx)), shape=(p_s, n_active)
+    ).tocsc()
+    Isp = sp.coo_matrix(
+        (np.ones(p_idx.size, dtype=bool), (s_idx, p_idx)), shape=(p_s, n_active)
+    ).tocsc()
+
+    A_out, S_mat, Z_mat, _tao, losses = gp_fn(
+        Xsp, Isp, R_single, int(A_spatial.shape[1]), ps, n_iter, rng, A_spatial
+    )
+
+    rec_patches = (
+        np.asarray(A_out) @ (np.asarray(Z_mat) * np.asarray(S_mat)).T
+    ).astype(np.float32, copy=False)
+    band_rec = np.zeros((n1, n2), dtype=np.float32)
+    count = np.zeros((n1, n2), dtype=np.float32)
+    for s in range(p_s):
+        np.add.at(band_rec, (Oy + di[s], Ox + dj[s]), rec_patches[s])
+        np.add.at(count, (Oy + di[s], Ox + dj[s]), np.float32(1.0))
+    nzc = count > 0
+    band_rec[nzc] /= count[nzc]
+    return band_rec, np.asarray(losses, dtype=float)
+
+
 def process_sem_eds_hspy(
     input_path: str | Path,
     output_path: str | Path | None = None,
@@ -162,6 +305,11 @@ def process_sem_eds_hspy(
     omega: float | None = None,
     seed: int = 0,
     overwrite: bool = False,
+    electron_image_path: str | Path | None = None,
+    electron_n_iter: int | None = None,
+    electron_step: int | None = None,
+    eds_n_iter: int | None = None,
+    use_fast: bool = False,
 ):
     """Load an SEM-EDS .hspy file, reconstruct with BPFA, and optionally save.
 
@@ -177,6 +325,23 @@ def process_sem_eds_hspy(
         finite, non-zero values in the sparse datacube.
     seed:
         Random seed used for BPFA's NumPy Generator.
+    electron_image_path:
+        Optional associated electron image (2D). When provided, BPFA first
+        learns a spatial dictionary ``A`` from the electron image, then applies
+        that fixed dictionary to reconstruct the EDS datacube.
+    electron_n_iter:
+        Gibbs iterations for dictionary learning on the electron image.
+        Defaults to ``n_iter``.
+    electron_step:
+        Patch stride for the electron-image dictionary-learning pass. Defaults
+        to ``step``.
+    eds_n_iter:
+        Gibbs iterations for reconstructing the EDS cube with a fixed
+        dictionary. Defaults to ``n_iter``.
+    use_fast:
+        If ``True``, use the BPFA-improve sampler (``bpfa_fast``: float32,
+        bounded BLAS threads, Cholesky solves) for dictionary learning and for
+        the fixed-dictionary EDS reconstruction.
 
     Returns
     -------
@@ -210,21 +375,173 @@ def process_sem_eds_hspy(
     if omega is None:
         omega = float(cube_shape[2])
 
-    holder = [cube]
-    del cube
-
     rng = np.random.default_rng(seed)
-    reconstructed, losses = bpfa(
-        holder.pop(),
-        mask,
-        patch_size=patch_size,
-        n_iter=n_iter,
-        K=K,
-        step=step,
-        omega=omega,
-        rng=rng,
-        return_losses=True,
-    )
+
+    if electron_image_path is not None:
+        electron_raw = load_electron_image(electron_image_path)
+        electron = _bin_electron_to_shape(electron_raw, cube_shape[:2])
+        if np.asarray(electron_raw).shape != np.asarray(electron).shape:
+            print(
+                "Binned electron image "
+                f"{np.asarray(electron_raw).shape} -> {np.asarray(electron).shape} "
+                "to match EDS navigation shape."
+            )
+        del electron_raw
+
+        # Normalise to unit standard deviation so the learned spatial atoms are
+        # O(1); the EDS sparse codes absorb the overall scale.
+        electron_scale = float(np.std(electron))
+        if not np.isfinite(electron_scale) or electron_scale == 0.0:
+            electron_scale = 1.0
+        electron_norm = (np.asarray(electron, dtype=np.float32) / electron_scale).astype(
+            np.float32
+        )
+        del electron
+
+        e_n_iter = n_iter if electron_n_iter is None else electron_n_iter
+        e_step = step if electron_step is None else electron_step
+        e_omega = 1.0
+
+        if use_fast:
+            fast_bpfa, fast_gp = _load_fast_bpfa()
+
+            def _gp_fn(X, Index, R, K_, ps_, nit_, rng_, Afix_):
+                return fast_gp(
+                    X, Index, R, K_, ps_, nit_, rng=rng_, method="sparse",
+                    fixed_A=Afix_, verbose=False,
+                )
+
+            print(
+                f"Learning dictionary from electron image (BPFA-improve): "
+                f"{electron_image_path} (shape={electron_norm.shape}, "
+                f"n_iter={e_n_iter}, K={K}, step={e_step}, scale={electron_scale:.6g})"
+            )
+            _electron_rec, electron_losses, A_spatial = fast_bpfa(
+                electron_norm,
+                None,
+                patch_size=patch_size,
+                n_iter=e_n_iter,
+                K=K,
+                step=e_step,
+                omega=e_omega,
+                rng=rng,
+                return_losses=True,
+                learn_dictionary=True,
+                return_dictionary=True,
+                verbose=True,
+            )
+        else:
+
+            def _gp_fn(X, Index, R, K_, ps_, nit_, rng_, Afix_):
+                return _reference_bpfa_gp(
+                    X, Index, R, K_, ps_, nit_, rng=rng_, method="sparse",
+                    fixed_A=Afix_,
+                )
+
+            print(
+                f"Learning dictionary from electron image: {electron_image_path} "
+                f"(shape={electron_norm.shape}, n_iter={e_n_iter}, K={K}, step={e_step}, "
+                f"scale={electron_scale:.6g})"
+            )
+            _electron_rec, electron_losses, A_spatial = bpfa(
+                electron_norm,
+                None,
+                patch_size=patch_size,
+                n_iter=e_n_iter,
+                K=K,
+                step=e_step,
+                omega=e_omega,
+                rng=rng,
+                return_losses=True,
+                learn_dictionary=True,
+                return_dictionary=True,
+            )
+        del _electron_rec, electron_norm
+        A_spatial = np.asarray(A_spatial)
+
+        e_n_iter_eds = n_iter if eds_n_iter is None else eds_n_iter
+        print(
+            "Reconstructing EDS cube with fixed electron-learned dictionary "
+            f"(n_iter={e_n_iter_eds})"
+        )
+
+        reconstructed = np.zeros(cube_shape, dtype=np.float32)
+        losses = []
+        # Reconstruct band-by-band so the 2D spatial dictionary (P=patch_size^2)
+        # learned from the electron image can be applied to each energy channel.
+        # Only patches containing an observed voxel in that channel are sampled
+        # (see _reconstruct_single_band_active), which keeps this tractable when
+        # most of the 1024 channels are empty.  Channels are independent given
+        # the shared spatial dictionary, so there is no cross-channel leakage.
+        R_single, _Ron, _Rn = cov_matrix(
+            np.array([1.0]),
+            1.0,
+            patch_size,
+            np.zeros(patch_size**2, dtype=bool),
+        )
+        n_nonempty = 0
+        for band in range(cube_shape[2]):
+            if mask is None:
+                band_provided = None
+            elif np.asarray(mask).ndim == 2:
+                band_provided = mask
+            else:
+                band_provided = np.asarray(mask)[:, :, band]
+
+            rec_band, band_losses = _reconstruct_single_band_active(
+                cube[:, :, band],
+                band_provided,
+                A_spatial,
+                patch_size,
+                e_n_iter_eds,
+                rng,
+                _gp_fn,
+                R_single,
+            )
+            if band_losses.size:
+                n_nonempty += 1
+                losses.append(float(band_losses[-1]))
+                reconstructed[:, :, band] = rec_band
+            if (band + 1) % 128 == 0 or band == cube_shape[2] - 1:
+                print(
+                    f"  reconstructed band {band + 1}/{cube_shape[2]} "
+                    f"({n_nonempty} nonempty so far)",
+                    flush=True,
+                )
+
+        if not losses:
+            losses = [0.0]
+        dictionary_source = str(electron_image_path)
+    else:
+        holder = [cube]
+        del cube
+        if use_fast:
+            fast_bpfa, _fast_gp = _load_fast_bpfa()
+            reconstructed, losses = fast_bpfa(
+                holder.pop(),
+                mask,
+                patch_size=patch_size,
+                n_iter=n_iter,
+                K=K,
+                step=step,
+                omega=omega,
+                rng=rng,
+                return_losses=True,
+                verbose=True,
+            )
+        else:
+            reconstructed, losses = bpfa(
+                holder.pop(),
+                mask,
+                patch_size=patch_size,
+                n_iter=n_iter,
+                K=K,
+                step=step,
+                omega=omega,
+                rng=rng,
+                return_losses=True,
+            )
+        dictionary_source = None
 
     # Reuse the loaded signal rather than deep-copying its large data array.
     out_signal = signal
@@ -243,11 +560,17 @@ def process_sem_eds_hspy(
     out_signal.metadata.set_item(
         "BPFA.mask", "inferred_nonzero_finite" if mask is None else "provided"
     )
+    if dictionary_source is not None:
+        out_signal.metadata.set_item("BPFA.dictionary_source", dictionary_source)
+        out_signal.metadata.set_item("BPFA.electron_scale", float(electron_scale))
+        out_signal.metadata.set_item("BPFA.electron_n_iter", int(e_n_iter))
+        out_signal.metadata.set_item("BPFA.electron_step", int(e_step))
+        out_signal.metadata.set_item("BPFA.eds_n_iter", int(e_n_iter_eds))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     out_signal.save(str(output_path), overwrite=overwrite)
 
-    return {
+    result = {
         "input": str(input_path),
         "output": str(output_path),
         "shape": cube_shape,
@@ -256,6 +579,9 @@ def process_sem_eds_hspy(
         "observed_count": observed_count,
         "losses": [float(x) for x in losses],
     }
+    if dictionary_source is not None:
+        result["dictionary_source"] = dictionary_source
+    return result
 
 
 def main():
@@ -275,6 +601,38 @@ def main():
     parser.add_argument("--omega", type=float, default=None)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="Use the BPFA-improve sampler (bpfa_fast) for speed.",
+    )
+    parser.add_argument(
+        "--electron-image",
+        default=None,
+        help=(
+            "Associated 2D electron image .hspy. When provided, learn a spatial "
+            "dictionary from this image and reconstruct the EDS cube with that "
+            "fixed dictionary (per energy channel)."
+        ),
+    )
+    parser.add_argument(
+        "--electron-iter",
+        type=int,
+        default=None,
+        help="Iterations for electron-image dictionary learning (default: --iter).",
+    )
+    parser.add_argument(
+        "--electron-step",
+        type=int,
+        default=None,
+        help="Patch stride for electron-image dictionary learning (default: --step).",
+    )
+    parser.add_argument(
+        "--eds-iter",
+        type=int,
+        default=None,
+        help="Iterations for EDS reconstruction with fixed dictionary (default: --iter).",
+    )
     args = parser.parse_args()
 
     result = process_sem_eds_hspy(
@@ -288,6 +646,11 @@ def main():
         omega=args.omega,
         seed=args.seed,
         overwrite=args.overwrite,
+        electron_image_path=args.electron_image,
+        electron_n_iter=args.electron_iter,
+        electron_step=args.electron_step,
+        eds_n_iter=args.eds_iter,
+        use_fast=args.fast,
     )
 
     print(f"Input:             {result['input']}")
@@ -296,6 +659,8 @@ def main():
     print(f"Observed fraction: {result['observed_fraction']:.6g}")
     print(f"Observed count:    {result['observed_count']}")
     print(f"Final loss (MSE):  {result['losses'][-1]:.6g}")
+    if "dictionary_source" in result:
+        print(f"Dictionary source: {result['dictionary_source']}")
 
 
 if __name__ == "__main__":

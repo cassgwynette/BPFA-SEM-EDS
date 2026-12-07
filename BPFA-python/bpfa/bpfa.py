@@ -29,7 +29,10 @@ def bpfa(
     rng: np.random.Generator | None = None,
     return_losses: bool = False,
     low_memory: bool = True,
-) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+    learn_dictionary: bool = True,
+    dictionary_A: np.ndarray | None = None,
+    return_dictionary: bool = False,
+):
     """Beta Process Factor Analysis reconstruction of a (hyper)spectral image.
 
     Parameters
@@ -75,25 +78,21 @@ def bpfa(
         it is strongly recommended for sparsely sampled data.  Set to
         ``False`` to use the original dense implementation (useful for small
         reference runs and equivalence tests).
+    learn_dictionary:
+        If ``True`` (default), learn the dictionary ``A`` with Gibbs updates.
+        If ``False``, keep ``A`` fixed to ``dictionary_A`` and only infer the
+        coefficients/indicators/noise (useful for transferring a dictionary).
+    dictionary_A:
+        Optional initial/fixed dictionary of shape ``(P, K)``.
+    return_dictionary:
+        If ``True``, also return the learned/fixed dictionary ``A``.
 
     Returns
     -------
-    np.ndarray or (np.ndarray, np.ndarray)
-        Reconstructed image, same shape as ``Y``. If ``return_losses`` is
-        True, also returns observed-entry reconstruction MSE per iteration.
-
-    Examples
-    --------
-    >>> import numpy as np
-    >>> from bpfa import bpfa
-    >>> Y = np.random.rand(64, 64, 10)
-    >>> mask = np.random.rand(64, 64) > 0.5
-    >>> Yhat = bpfa(Y, mask, patch_size=4, n_iter=50, K=64)
-
-    Notes
-    -----
-    For large images, consider increasing ``step`` or reducing ``patch_size``
-    to keep runtime manageable.
+    np.ndarray or tuple
+        Reconstructed image, same shape as ``Y``. If ``return_losses`` and/or
+        ``return_dictionary`` are requested, extra values are appended in the
+        order ``(Xhat, losses, A)`` (only those requested are included).
     """
     Y = np.asarray(Y)
 
@@ -156,8 +155,33 @@ def bpfa(
     # 3. Gibbs sampler
     print("Running BPFA Gibbs sampler ...")
     method = "sparse" if use_sparse else "dense"
+    fixed_A = None
+    if not learn_dictionary:
+        if dictionary_A is None:
+            raise ValueError("dictionary_A is required when learn_dictionary=False.")
+        fixed_A = np.asarray(dictionary_A, dtype=float)
+        if fixed_A.shape[0] != P:
+            raise ValueError(
+                f"dictionary_A must have shape (P, K)=({P}, K), got {fixed_A.shape}."
+            )
+        if fixed_A.shape[1] != K:
+            K = fixed_A.shape[1]
+        if fixed_A.shape != (P, K):
+            raise ValueError(
+                f"dictionary_A must have shape {(P, K)} (P=patch_size**2*n_band, K), "
+                f"got {fixed_A.shape}."
+            )
+
     A, S, Z, tao, losses = bpfa_gp(
-        X, Index, R, K, patch_size, n_iter, rng=rng, method=method
+        X,
+        Index,
+        R,
+        K,
+        patch_size,
+        n_iter,
+        rng=rng,
+        method=method,
+        fixed_A=fixed_A,
     )
 
     # 4. Reconstruct patches then fold back into the image
@@ -196,6 +220,12 @@ def bpfa(
     # Drop the singleton band axis if input was 2-D
     if squeeze:
         Xhat = Xhat[:, :, 0]
+
+    result = [Xhat]
     if return_losses:
-        return Xhat, losses
-    return Xhat
+        result.append(losses)
+    if return_dictionary:
+        result.append(A)
+    if len(result) == 1:
+        return result[0]
+    return tuple(result)
