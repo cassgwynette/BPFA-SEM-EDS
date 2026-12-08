@@ -10,8 +10,11 @@ implementation remains fully usable for comparison.
 | `bpfa_fast/bpfa_gp.py` | the optimised sparse and dense Gibbs samplers |
 | `bpfa_fast/bpfa.py` | top-level `bpfa(...)` wrapper, same API as `bpfa.bpfa` |
 | `bpfa_fast/__init__.py` | package exports (self-contained; reference utilities vendored) |
-| `selftest.py` | numerical self-checks (block algebra, samplers, end-to-end PSNR) |
-| `benchmark.py` | like-for-like sampler timing of reference vs fast variants |
+| `bpfa_fast/gpu_sampler.py` | Intel XPU GPU sparse sampler (`device="gpu"`) |
+| `OIread.py` | `.h5oina` → HyperSpy `.hspy` conversion (EDS cube + electron image) |
+| `SEM-EDS.py` | `.hspy` SEM-EDS reconstruction driver (optional electron-trained dictionary) |
+| `h5oina_reconstruct.py` | `.h5oina` → BPFA → element-map comparison figure pipeline |
+| `2d_bpfa_comparison.py`, `generate_random_mask.py` | 2-D image masked-reconstruction comparison + random-mask utility |
 
 ## The three optimisations
 
@@ -61,79 +64,10 @@ For the original float64 numerics with the default thread pool, use
 sampler directly with the same arguments as `bpfa.bpfa_gp(...)` plus `dtype`
 and `blas_threads`.
 
-Run the checks and benchmarks from this directory:
-
-```bash
-/home/cassandra/CompressedImaging/.venv/bin/python selftest.py
-/home/cassandra/CompressedImaging/.venv/bin/python benchmark.py --preset medium
-/home/cassandra/CompressedImaging/.venv/bin/python benchmark.py --preset eds --skip-original-default
-```
-
-## Validation
-
-`selftest.py` checks:
-
-* block factor/solve/inverse identities to machine precision (float64) and
-  ~1e-7 (float32);
-* sampler output shapes, dtypes and finiteness;
-* end-to-end reconstruction reaches a PSNR between the zero-fill baseline and
-  the reference result (typically within <1 dB).
-
-Example output:
-
-```
-[1] block Cholesky / triangular solve
-    float64: factor=9.66e-17 solve=1.55e-16 inv=1.99e-16 cov-factor=2.42e-16 PASS
-    float32: factor=5.26e-08 solve=7.49e-08 inv=6.70e-08 cov-factor=8.70e-08 PASS
-[2] sampler shapes, dtypes and losses
-    reference  finite=True final MSE=0.0111435
-    fast32     finite=True final MSE=0.0101464
-    fast64     finite=True final MSE=0.00971017
-[3] end-to-end reconstruction quality
-    zero-fill:  13.88 dB
-    reference:  19.15 dB
-    fast32:     19.29 dB
-```
-
-## Benchmark results
-
-Environment: Python 3.12, NumPy 2.5, SciPy 1.18, scipy-openblas64. Timings are
-sampler-only (`s/iter`); the machine was under load, so absolute values are
-noisy but the ratios are robust.
-
-### Medium — 96x96 pixels, 100 bands, patch 2, K=64, 10% observed
-
-| variant | dtype | threads | s/iter | speedup | final MSE |
-| --- | --- | --- | ---: | ---: | ---: |
-| reference / default BLAS | float64 | default | 27.983 | 1.00x | 0.00929 |
-| reference / 1 BLAS thread | float64 | 1 | 1.869 | 14.97x | 0.00929 |
-| fast float64 / 1 thread | float64 | 1 | 1.735 | 16.13x | 0.00832 |
-| fast float32 / 1 thread | float32 | 1 | 1.627 | 17.20x | 0.00857 |
-
-### EDS-like — 128x128 pixels, 256 bands, patch 2, K=128, 10% observed
-
-| variant | dtype | threads | s/iter | speedup | final MSE |
-| --- | --- | --- | ---: | ---: | ---: |
-| reference / 1 BLAS thread | float64 | 1 | 22.241 | 1.00x | 0.00371 |
-| fast float64 / 1 thread | float64 | 1 | 19.928 | 1.12x | 0.00367 |
-| fast float32 / 1 thread | float32 | 1 | 17.978 | 1.24x | 0.00387 |
-
-Interpretation:
-
-* **Thread limiting dominates**: on the medium case it alone gives ~15x over
-  the default-thread reference, and the fast sampler reaches ~17x.
-* **Cholesky solves** give a small but consistent ~5–10% win at equal threads
-  on the medium case and ~12% on the EDS-like case.
-* **float32** adds a further ~5–10% (medium) to ~10% (EDS-like).
-* Final observed-entry MSEs are comparable across variants; differences are
-  sampling noise, not a loss of model quality.
-
-The reference implementation with **default** BLAS threads is the baseline most
-users actually hit, so the practical end-to-end speedup is roughly the
-`default -> fast32 / 1 thread` ratio (~17x for the medium case). For the
-EDS-like configuration the default-thread reference is far slower still, so the
-practical gain there is larger than the 1.24x shown against the
-already-thread-limited reference.
+Numerical self-checks for this sampler live in the repo-level
+`experiments/selftest.py` (kept outside this package folder).
+Benchmark/prototype scripts have been removed; historical timings are
+summarised in the repository README.
 
 ## GPU backend (Intel Arc B390, optional)
 
@@ -144,13 +78,10 @@ rec = bpfa_fast.bpfa(Y, mask, patch_size=2, K=128, n_iter=100,
                      device="gpu")   # sparse, float32; needs PyTorch XPU
 ```
 
-Verified against the CPU sampler (`check_gpu_equivalence.py`): with identical
-inputs the posterior mean/draw agree to ~1e-7 relative (float32 rounding);
-end-to-end trajectories are statistically equivalent but not bitwise identical
-(different RNG streams, device scatter ordering). See
-[`GPU_PROTOTYPE.md`](GPU_PROTOTYPE.md) for setup, design, micro-benchmarks and
-timings: ~2.7× over the CPU sampler on the real 2 kV support (~8 s/iter),
-~1.2–1.3× on medium/EDS-sized problems. `bpfa_gpu/` retains the original
-standalone prototype used for that validation. The standalone C++/OpenCL
+With identical inputs the posterior mean/draw agree with the CPU sampler to
+~1e-7 relative (float32 rounding); end-to-end trajectories are statistically
+equivalent but not bitwise identical (different RNG streams, device scatter
+ordering). Install with `uv sync --extra gpu` from the repo root; the backend
+lives in `bpfa_fast/gpu_sampler.py`. The standalone C++/OpenCL
 implementation (sampler + folding + Qt GUI, ~0.2 s/iter at 2 kV scale) lives
 in the sibling top-level folder [`../BPFA-Cpp/`](../BPFA-Cpp/).

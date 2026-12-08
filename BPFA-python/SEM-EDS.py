@@ -22,7 +22,7 @@ import numpy as np
 import scipy.sparse as sp
 
 # Allow running from the repository root without installing the bpfa package.
-REPO_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parents[1]
 BPFA_DEP = REPO_ROOT / "BPFA-dep"
 if str(BPFA_DEP) not in sys.path:
     sys.path.insert(0, str(BPFA_DEP))

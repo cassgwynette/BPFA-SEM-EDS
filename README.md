@@ -13,14 +13,16 @@ application scripts built on top of it.
 
 | Path | Contents |
 |---|---|
-| `BPFA-python/` | **Current package.** Optimised sampler `bpfa_fast` (CPU + Intel XPU GPU), vendored reference utilities, benchmarks and self-tests. This is the package to use. |
+| `BPFA-python/` | **Current package.** Optimised sampler `bpfa_fast` (CPU + Intel XPU GPU), file readers (`OIread.py`, `SEM-EDS.py`) and reconstruction-comparison drivers (`h5oina_reconstruct.py`, `2d_bpfa_comparison.py`). This is the package to use. |
+| `experiments/` | Non-core drivers kept out of the package folder: sampler self-checks (`selftest.py`), electron GPU reconstruction (`run_electron_gpu_recon.py`), fast-sampler wrapper (`run_electron_comparison_fast.py`). |
 | `BPFA-dep/` | Original reference Python port (package name `bpfa`), kept for comparison and regression tests. Deprecated — prefer `bpfa_fast`. |
 | `BPFA-master/` | MATLAB originals (reference only). |
 | `BPFA-Cpp/` | C++ / OpenCL experiment (separate driver scripts). |
 | `src/compressed_imaging/` | Root project application package (declared in the root `pyproject.toml`). |
-| `SEM-EDS.py`, `run_*.py`, `*_figures.py` | Application and experiment drivers (SEM-EDS reconstruction, electron-guided dictionary transfer, GPU pipelines, held-out ablations). |
+| `BPFA-python/h5oina_reconstruct.py`, `BPFA-python/SEM-EDS.py`, `BPFA-python/OIread.py` | Application drivers: end-to-end `.h5oina` → BPFA → element-map figure pipeline, `.hspy` SEM-EDS reconstruction, and `.h5oina` → `.hspy` conversion. |
+| `BPFA-python/2d_bpfa_comparison.py` | General 2-D image masked-reconstruction comparison (any grayscale/colour image file). |
 | `figures/` | Example outputs from the experiments below. |
-| `h5py/EmilysGarnet/` | Example SEM-EDS / electron-image `.hspy` data used in the experiments (local data; bring your own `.hspy` files or adjust paths). |
+| `h5py/EmilysGarnet/`, `h5oina/EmilysGarnet/` | Example SEM-EDS / electron-image data (converted `.hspy` files and raw `.h5oina` files) used in the experiments (local data; bring your own files or adjust paths). |
 
 ## Environment (reproduction)
 
@@ -105,78 +107,92 @@ rec = bpfa(Y, mask, patch_size=2, n_iter=100, K=128,
 # vectorize_patch(..., sparse=True)        — support-only patch matrix
 ```
 
+### `.h5oina` driver (recommended)
+
+End-to-end pipeline: read a raw `.h5oina` file (EDS cube + electron image),
+optionally subsample with a random mask, optionally train the dictionary
+on the in-file electron image, reconstruct, integrate the selected
+element peaks, and write an Original / Sparse sample / Reconstruction
+comparison figure (plus `*_maps.npz` and `*_summary.json`):
+
+```bash
+# Electron-trained dictionary, 30% count mask, GPU
+uv sync --extra gpu
+.venv/bin/python BPFA-python/h5oina_reconstruct.py \
+    "h5oina/EmilysGarnet/EmilysGarnet Emily's  Garnet 2kV  Map Data 2.h5oina" \
+    --elements C O Si Al --train-electron --mask-frac 0.3 --device gpu
+
+# Dictionary learned from the EDS cube itself, no mask, CPU
+.venv/bin/python BPFA-python/h5oina_reconstruct.py \
+    "h5oina/EmilysGarnet/EmilysGarnet Emily's  Garnet 10kv 3 Map Data 9.h5oina" \
+    --elements C O Si Al --iter 20
+```
+
+Useful options: `--mask-mode spatial` (subsample pixels instead of nonzero
+voxels), `--omega` (spectral GP length-scale in channels, joint mode),
+`--device gpu`, `--crop N` (top-left square crop for quick tests), and
+`--output PATH` for the figure. Run with `--help` for the full list.
+
 ### SEM-EDS driver
 
 ```bash
 # Basic reconstruction (mask inferred from non-zero entries)
-.venv/bin/python SEM-EDS.py "path/to/input.hspy" \
+.venv/bin/python BPFA-python/SEM-EDS.py "path/to/input.hspy" \
     --output "path/to/input_bpfa.hspy" --overwrite
 
 # Electron-guided: learn the spatial dictionary from the associated
 # electron image, then reconstruct the EDS cube with it fixed
-.venv/bin/python SEM-EDS.py "h5py/EmilysGarnet/... Map Data 2.hspy" \
+.venv/bin/python BPFA-python/SEM-EDS.py "h5py/EmilysGarnet/... Map Data 2.hspy" \
     --electron-image "h5py/EmilysGarnet/... Map Data 2_electron.hspy" \
     --fast --patch-size 2 --K 128 --electron-iter 30 --eds-iter 20 \
     --output "h5py/EmilysGarnet/reconstruction/output_bpfa.hspy" --overwrite
 ```
 
-(`--fast` selects the `bpfa_fast` CPU sampler in `SEM-EDS.py`; the
-full GPU pipelines are the `run_*_gpu.py` drivers.)
+(`--fast` selects the `bpfa_fast` CPU sampler in `SEM-EDS.py`; use
+`h5oina_reconstruct.py --device gpu` for the GPU pipelines.)
 
 ### Helper scripts
 
 ```bash
 # Random boolean mask (sparsity = fraction of True / observed entries)
-.venv/bin/python generate_random_mask.py --size 768 1024 1024 \
+.venv/bin/python BPFA-python/generate_random_mask.py --size 768 1024 1024 \
     --sparsity 0.05 --seed 0 --output mask.npy
 
-# Element-map comparison figure (original vs reconstruction, optional electron panel)
-.venv/bin/python element_map_comparison.py ORIGINAL.hspy RECONSTRUCTION.hspy \
-    --electron-image ELECTRON.hspy \
-    --output figures/element_maps.png --gamma-original 0.35 --gamma-reconstruction 0.7
 ```
 
-## Benchmarks and comparisons
+## Comparisons and self-checks
 
 ```bash
 # Numerical self-checks of the optimised sampler (block algebra, shapes, PSNR)
-cd BPFA-python && ../.venv/bin/python selftest.py
+.venv/bin/python experiments/selftest.py
 
-# CPU sampler timing: reference vs fast variants
-../.venv/bin/python benchmark.py --preset medium
-../.venv/bin/python benchmark.py --preset eds --skip-original-default
-
-# GPU vs CPU timing (needs `uv sync --extra gpu`)
-../.venv/bin/python benchmark_gpu.py --preset kv2
-../.venv/bin/python check_gpu_equivalence.py
-
-# Electron image with random masks (2/5/10/20/30% observed -> comparison figure)
-../.venv/bin/python run_electron_comparison_fast.py \
-    --iter 20 --step 4 --K 64 --patch-size 8 --seed 0 \
-    --output figures/electron_bpfa_mask_comparison_bpfa_improve.png
+# Any 2-D grayscale/colour image (TIFF/PNG/JPEG/NPY/HSPY) with random masks
+# (2/5/10/20/30% observed -> comparison figure)
+../.venv/bin/python 2d_bpfa_comparison.py \
+    --input path/to/image.tiff --iter 20 --step 4 --K 64 --patch-size 8 --seed 0
+# (the electron-image .hspy default input works unchanged; see --help)
 ```
 
-Ablation / convergence experiments (each writes CSV/JSON summaries):
+Ablation / convergence experiments (each writes JSON summaries):
 
 ```bash
-# Patch-size ablation with fixed 20% voxel hold-out (patch 2 vs 4)
-.venv/bin/python heldout_patch_ablation.py --patch-sizes 2 4
-
-# Spectral GP length-scale sweep (one GPU process per omega, then combine)
+# Spectral GP length-scale sweep over the joint model (one run per omega)
 for om in 1024 100 25 10 5; do
-  /path/to/gpu-venv/bin/python run_eds10k_omega_sweep.py --omega $om
+  .venv/bin/python BPFA-python/h5oina_reconstruct.py INPUT.h5oina \
+      --elements C O Si Al --omega $om --output figures/omega_$om.png
 done
-/path/to/gpu-venv/bin/python run_eds10k_omega_sweep.py --stage combine
 
-# Convergence trace to 200 iterations for one element map, then plot
-/path/to/gpu-venv/bin/python run_2kv_convergence.py --element C --max-iter 200
-.venv/bin/python convergence_figure.py
+# Convergence check: compare reconstructions at increasing iteration counts
+# (training loss plateaus much later than held-out error; see figure below)
+.venv/bin/python BPFA-python/h5oina_reconstruct.py INPUT.h5oina \
+    --elements C O Si Al --iter 20 --output figures/iter20.png
+.venv/bin/python BPFA-python/h5oina_reconstruct.py INPUT.h5oina \
+    --elements C O Si Al --iter 100 --output figures/iter100.png
 ```
 
-GPU pipelines for the 10 kV / 2 kV cubes are staged in
-`run_eds10k_gpu.py`, `run_2kv_cube_gpu.py`, `run_electron_gpu_recon.py`
-(`--stage prep|train-electron|joint|fixed|combine` — run stages as
-separate processes; see each script's docstring).
+The Map Data 9 electron-image GPU reconstruction is staged in
+`experiments/run_electron_gpu_recon.py`
+(`--stage pure|train|fixed` — run stages as separate processes).
 
 ## Example figures
 
