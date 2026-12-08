@@ -2,7 +2,7 @@
 
 Run with the GPU venv python, e.g.::
 
-    /tmp/opencode/bpfa-gpu-venv/bin/python microbench_gpu.py
+    /home/cassandra/bpfa-gpu-venv/bin/python microbench_gpu.py
 """
 
 from __future__ import annotations

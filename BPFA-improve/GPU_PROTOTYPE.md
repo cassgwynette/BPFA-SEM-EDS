@@ -21,8 +21,8 @@ The GPU stack is **not** installed in the project venv (and installing it there
 would be invasive), so the prototype uses an isolated venv:
 
 ```bash
-uv venv --python /home/cassandra/CompressedImaging/.venv/bin/python /tmp/opencode/bpfa-gpu-venv
-uv pip install --python /tmp/opencode/bpfa-gpu-venv/bin/python 'torch==2.9.1+xpu' \
+uv venv --python /home/cassandra/CompressedImaging/.venv/bin/python /home/cassandra/bpfa-gpu-venv
+uv pip install --python /home/cassandra/bpfa-gpu-venv/bin/python 'torch==2.9.1+xpu' \
     numpy scipy threadpoolctl h5py \
     --index-url https://download.pytorch.org/whl/xpu \
     --extra-index-url https://pypi.org/simple \

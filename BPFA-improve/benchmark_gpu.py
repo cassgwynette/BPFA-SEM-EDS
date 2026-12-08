@@ -3,7 +3,7 @@
 Synthetic CSC supports with the same (P, N, K, nnz) as representative cases.
 Run with the GPU venv python::
 
-    /tmp/opencode/bpfa-gpu-venv/bin/python benchmark_gpu.py [--preset kv2|eds|medium] [--iters N]
+    /home/cassandra/bpfa-gpu-venv/bin/python benchmark_gpu.py [--preset kv2|eds|medium] [--iters N]
 """
 
 from __future__ import annotations

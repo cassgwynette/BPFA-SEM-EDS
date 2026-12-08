@@ -151,4 +151,6 @@ end-to-end trajectories are statistically equivalent but not bitwise identical
 [`GPU_PROTOTYPE.md`](GPU_PROTOTYPE.md) for setup, design, micro-benchmarks and
 timings: ~2.7× over the CPU sampler on the real 2 kV support (~8 s/iter),
 ~1.2–1.3× on medium/EDS-sized problems. `bpfa_gpu/` retains the original
-standalone prototype used for that validation.
+standalone prototype used for that validation. The standalone C++/OpenCL
+implementation (sampler + folding + Qt GUI, ~0.2 s/iter at 2 kV scale) lives
+in the sibling top-level folder [`../BPFA-Cpp/`](../BPFA-Cpp/).

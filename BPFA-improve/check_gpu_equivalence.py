@@ -7,7 +7,7 @@
 
 Run with the GPU venv python::
 
-    /tmp/opencode/bpfa-gpu-venv/bin/python check_gpu_equivalence.py
+    /home/cassandra/bpfa-gpu-venv/bin/python check_gpu_equivalence.py
 """
 
 from __future__ import annotations
