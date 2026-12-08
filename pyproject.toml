@@ -10,7 +10,28 @@ dependencies = [
     "hyperspy[all]>=2.5.0",
     "hyperspyui>=2.0.2",
     "numba>=0.68.1",
+    # Direct dependencies of BPFA-python/bpfa_fast (previously transitive only)
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "threadpoolctl>=3.0",
 ]
+
+[project.optional-dependencies]
+# GPU support (Intel XPU / Arc): install with `uv sync --extra gpu`.
+gpu = [
+    "torch==2.9.1+xpu; sys_platform == 'linux' and platform_machine == 'x86_64' and python_full_version < '3.14'",
+]
+
+[tool.uv]
+index-strategy = "unsafe-best-match"
+
+[[tool.uv.index]]
+name = "pytorch-xpu"
+url = "https://download.pytorch.org/whl/xpu"
+
+[tool.uv.sources]
+torch = { index = "pytorch-xpu" }
+pytorch-triton-xpu = { index = "pytorch-xpu" }
 
 [project.scripts]
 compressed-imaging = "compressed_imaging:main"
@@ -18,3 +39,4 @@ compressed-imaging = "compressed_imaging:main"
 [build-system]
 requires = ["uv_build>=0.13.8,<0.14.0"]
 build-backend = "uv_build"
+

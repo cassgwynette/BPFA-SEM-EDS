@@ -21,11 +21,11 @@ import hyperspy.api as hs
 import numpy as np
 import scipy.sparse as sp
 
-# Allow running from the repository root without installing BPFA-python as a package.
+# Allow running from the repository root without installing the bpfa package.
 REPO_ROOT = Path(__file__).resolve().parent
-BPFA_PYTHON = REPO_ROOT / "BPFA-python"
-if str(BPFA_PYTHON) not in sys.path:
-    sys.path.insert(0, str(BPFA_PYTHON))
+BPFA_DEP = REPO_ROOT / "BPFA-dep"
+if str(BPFA_DEP) not in sys.path:
+    sys.path.insert(0, str(BPFA_DEP))
 
 from bpfa import bpfa  # noqa: E402
 from bpfa.bpfa_gp import bpfa_gp as _reference_bpfa_gp  # noqa: E402
@@ -169,9 +169,9 @@ def _observed_stats(cube: np.ndarray, mask: np.ndarray | None) -> tuple[int, flo
 
 def _load_fast_bpfa():
     """Import the BPFA-improve (``bpfa_fast``) callables, adding its path."""
-    improve = REPO_ROOT / "BPFA-improve"
-    if str(improve) not in sys.path:
-        sys.path.insert(0, str(improve))
+    fast_dir = REPO_ROOT / "BPFA-python"
+    if str(fast_dir) not in sys.path:
+        sys.path.insert(0, str(fast_dir))
     import bpfa_fast
 
     return bpfa_fast.bpfa, bpfa_fast.bpfa_gp
