@@ -15,7 +15,11 @@ Options
 -------
 - Random mask: ``--mask-frac 0.3`` keeps 30% of the observed entries.
   ``--mask-mode count`` (default) subsamples nonzero voxels;
-  ``--mask-mode spatial`` subsamples pixels (same pixels in every channel).
+  ``--mask-mode spatial`` subsamples pixels (same 2D mask in every
+  channel); ``--mask-mode spatial-independent`` subsamples pixels
+  independently in every channel. Spatial joint reconstruction splits
+  channels into budget-sized groups so arbitrary ratios run in bounded
+  memory (per-group dictionaries).
 - Dictionary: with ``--train-electron`` a spatial dictionary is learned
   from the electron image stored in the same file and held fixed while
   each selected energy channel is reconstructed independently.
@@ -72,6 +76,39 @@ from bpfa_fast.cov_matrix import cov_matrix  # noqa: E402
 from bpfa_fast.vectorize_patch import _patch_origins  # noqa: E402
 import OIread  # noqa: E402
 from generate_random_mask import generate_random_mask  # noqa: E402
+
+# Hard budget for patch-entry support size. A spatial (per-pixel) mask on a
+# many-channel cube expands to ratio * pixels * channels * patch overlaps
+# entries, which quickly exceeds RAM; reject such runs up front with
+# guidance instead of OOM-killing mid-sampling.
+MAX_PATCH_ENTRIES = 100_000_000
+
+
+def estimate_patch_entries(n_voxels, patch_size, step):
+    """Approximate patch-entry count for a voxel support (upper bound)."""
+    if n_voxels <= 0:
+        return 0
+    per_voxel = max(1.0, (float(patch_size) / float(max(step, 1))) ** 2)
+    return int(n_voxels * per_voxel)
+
+
+def channel_groups(counts_per_ch, patch_size, step):
+    """Greedy channel groups whose patch-entry estimates fit the budget."""
+    factor = max(1.0, (float(patch_size) / float(max(step, 1))) ** 2)
+    groups = []
+    cur = []
+    cur_est = 0.0
+    for c, nv in enumerate(counts_per_ch):
+        e = float(nv) * factor
+        if cur and cur_est + e > MAX_PATCH_ENTRIES:
+            groups.append(cur)
+            cur = []
+            cur_est = 0.0
+        cur.append(c)
+        cur_est += e
+    if cur:
+        groups.append(cur)
+    return groups
 
 
 # ---------------------------------------------------------------------------
@@ -363,7 +400,8 @@ def reconstruct_per_channel(vox, shape, subchannels, elem_subindices, A_e,
         )
         rec_patches = (np.asarray(_A) @ (np.asarray(Z_mat) * np.asarray(S_mat)).T).astype(np.float32)
         rec_band = fold_patches(rec_patches, Oy, Ox, shape, ps)
-        elem_maps[sub_to_elem[c]] += rec_band
+        if c in sub_to_elem:
+            elem_maps[sub_to_elem[c]] += rec_band
         w_num += float(losses[-1]) * int(p_idx.size)
         w_den += int(p_idx.size)
         print(f"  channel {subchannels[c]} done (active patches {oi.size}, "
@@ -378,6 +416,54 @@ def reconstruct_per_channel(vox, shape, subchannels, elem_subindices, A_e,
 # Reconstruction: joint (dictionary learned from the EDS subcube)
 # ---------------------------------------------------------------------------
 
+def build_spatial_support(vox, shape, n_sub, mask):
+    """Voxel support for a spatial mask over the selected subchannels.
+
+    ``mask`` is either 2D ``(ny, nx)`` (same pixels in every subchannel)
+    or 3D ``(ny, nx, n_sub)`` (independent mask per subchannel). Every
+    masked voxel contributes one entry (values from the nonzero-voxel
+    list, zero where no count was recorded). Avoids materialising a
+    dense subcube; callers must budget-check the size with
+    :func:`estimate_patch_entries` first.
+    """
+    ny, nx = shape
+    mask = np.asarray(mask)
+    if mask.ndim == 3:
+        ys64, xs64, ss64 = np.nonzero(mask)
+        if ys64.size == 0:
+            z = np.empty(0, dtype=np.int32)
+            return z, z.copy(), z.copy(), np.empty(0, dtype=np.float32)
+        ys = ys64.astype(np.int32); xs = xs64.astype(np.int32); ss = ss64.astype(np.int32)
+        vs = np.zeros(ys64.size, dtype=np.float32)
+        vy, vx, vsub, vval = vox["y"], vox["x"], vox["sub"], vox["val"]
+        if vy.size:
+            keep = mask[vy, vx, vsub]
+            if np.any(keep):
+                sup_keys = (ys64.astype(np.int64) * nx + xs64) * n_sub + ss64
+                vox_keys = (vy[keep].astype(np.int64) * nx + vx[keep]) * n_sub + vsub[keep]
+                pos = np.searchsorted(sup_keys, vox_keys)
+                vs[pos] = vval[keep].astype(np.float32)
+        return ys, xs, ss, vs
+    mask2d = mask
+    my, mx = np.nonzero(mask2d)
+    m = my.size
+    if m == 0:
+        z = np.empty(0, dtype=np.int32)
+        return z, z.copy(), z.copy(), np.empty(0, dtype=np.float32)
+    ys = np.repeat(my.astype(np.int32), n_sub)
+    xs = np.repeat(mx.astype(np.int32), n_sub)
+    ss = np.tile(np.arange(n_sub, dtype=np.int32), m)
+    vs = np.zeros(m * n_sub, dtype=np.float32)
+    vy, vx, vsub, vval = vox["y"], vox["x"], vox["sub"], vox["val"]
+    if vy.size:
+        keep = mask2d[vy, vx]
+        if np.any(keep):
+            pix_keys = my.astype(np.int64) * nx + mx.astype(np.int64)
+            pos = np.searchsorted(pix_keys, vy[keep].astype(np.int64) * nx + vx[keep])
+            vs[pos.astype(np.int64) * n_sub + vsub[keep]] = vval[keep].astype(np.float32)
+    return ys, xs, ss, vs
+
+
 def reconstruct_joint(vox, shape, subchannels, elem_subindices, *,
                       patch_size, n_iter, K, step, omega, device, seed,
                       support):
@@ -390,6 +476,13 @@ def reconstruct_joint(vox, shape, subchannels, elem_subindices, *,
     origins_x = _patch_origins(nx, ps, step)
     Ni, Nj = origins_y.size, origins_x.size
     ys, xs, ss, vs = support
+    est_entries = estimate_patch_entries(len(vs), patch_size, step)
+    if est_entries > MAX_PATCH_ENTRIES:
+        raise ValueError(
+            f"support would expand to ~{est_entries:,} patch entries "
+            f"(budget {MAX_PATCH_ENTRIES:,}); use --mask-mode count, "
+            f"--train-electron, a larger --step, --crop, or fewer --elements"
+        )
     lut_y = -np.ones(ny, dtype=np.int64); lut_y[origins_y] = np.arange(Ni)
     lut_x = -np.ones(nx, dtype=np.int64); lut_x[origins_x] = np.arange(Nj)
 
@@ -408,6 +501,14 @@ def reconstruct_joint(vox, shape, subchannels, elem_subindices, *,
             rows_l.append((ss[valid].astype(np.int64) * P_s + s_idx).astype(np.int32))
             cols_l.append((oj[valid] * Ni + oi[valid]).astype(np.int32))
             vals_l.append(vs[valid].astype(np.float32))
+    if not rows_l:
+        # No observed entries fall in any sampled patch (e.g. an empty crop).
+        elem_maps = {name: np.zeros(shape, dtype=np.float32) for name in elem_subindices}
+        info = {"sampler_time_s": 0.0, "folding_time_s": 0.0,
+                "reconstruction_time_s": 0.0, "losses": [],
+                "final_mse": float("nan"), "empty_support": True}
+        print("WARNING: empty observed support; returning zero maps.", flush=True)
+        return elem_maps, info
     rows = np.concatenate(rows_l); cols = np.concatenate(cols_l); vals = np.concatenate(vals_l)
     P = P_s * n_sub
     N = Ni * Nj
@@ -461,25 +562,6 @@ def reconstruct_joint(vox, shape, subchannels, elem_subindices, *,
             "reconstruction_time_s": t_sampler + t_fold,
             "losses": [float(v) for v in losses], "final_mse": float(losses[-1])}
     return elem_maps, info
-
-
-def reconstruct_joint_dense(subcube, mask2d, elem_subindices, *,
-                            patch_size, n_iter, K, step, omega, device, seed):
-    """Spatial-mask joint fallback via the top-level bpfa (dense subcube)."""
-    print("WARNING: spatial mask + joint mode uses the dense-subcube path "
-          "(slower); --mask-mode count is recommended for large cubes.", flush=True)
-    t0 = time.perf_counter()
-    rec_sub, losses = bpfa_fast.bpfa(
-        subcube, mask2d, patch_size=patch_size, n_iter=n_iter, K=K, step=step,
-        omega=float(omega), rng=np.random.default_rng(seed),
-        return_losses=True, device=device, verbose=True,
-    )
-    elapsed = time.perf_counter() - t0
-    elem_maps = {}
-    for name, subs in elem_subindices.items():
-        elem_maps[name] = np.asarray(rec_sub[:, :, subs], dtype=np.float32).sum(axis=2)
-    return elem_maps, {"reconstruction_time_s": elapsed, "losses": [float(v) for v in losses],
-                        "final_mse": float(losses[-1])}
 
 
 # ---------------------------------------------------------------------------
@@ -551,8 +633,12 @@ def main(argv=None):
                         help="Square crop (top-left) in pixels, for quick tests")
     parser.add_argument("--mask-frac", type=float, default=None,
                         help="Observed fraction for a random mask, e.g. 0.3 (default: no mask)")
-    parser.add_argument("--mask-mode", choices=["count", "spatial"], default="count",
-                        help="count: keep fraction of nonzero voxels; spatial: keep fraction of pixels (default: count)")
+    parser.add_argument("--mask-mode",
+                        choices=["count", "spatial", "spatial-independent"],
+                        default="count",
+                        help="count: keep fraction of nonzero voxels; spatial: keep fraction of "
+                             "pixels, same 2D mask in every channel; spatial-independent: independent "
+                             "pixel mask per channel (default: count)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--train-electron", action=argparse.BooleanOptionalAction, default=False,
                         help="Train the dictionary on the electron image in the file (default: learn from EDS cube)")
@@ -607,6 +693,7 @@ def main(argv=None):
     # --- Random mask -------------------------------------------------------
     sparse_maps = None
     mask2d = None
+    mask3d = None
     keep = None
     if args.mask_frac is not None:
         if args.mask_mode == "count":
@@ -618,6 +705,18 @@ def main(argv=None):
             )
             print(f"Mask (count): kept {int(keep.sum())}/{vox['y'].size} nonzero voxels "
                   f"({args.mask_frac:.0%})", flush=True)
+        elif args.mask_mode == "spatial-independent":
+            mask3d = np.empty((shape[0], shape[1], len(subchannels)), dtype=bool)
+            for c in range(len(subchannels)):
+                mask3d[:, :, c] = generate_random_mask(
+                    shape, args.mask_frac, seed=args.seed + 1000 * c)
+            kv = mask3d[vox["y"], vox["x"], vox["sub"]]
+            sparse_maps = integrate_maps(
+                vox["y"][kv], vox["x"][kv], vox["sub"][kv], vox["val"][kv],
+                shape, elem_subindices,
+            )
+            print(f"Mask (spatial-independent): kept {int(mask3d.sum())}/{mask3d.size} voxels "
+                  f"({args.mask_frac:.0%} per channel)", flush=True)
         else:  # spatial
             mask2d = generate_random_mask(shape, args.mask_frac, seed=args.seed)
             sparse_maps = {k: (v * mask2d).astype(np.float32) for k, v in orig_maps.items()}
@@ -649,6 +748,9 @@ def main(argv=None):
                 lo, hi = int(starts[c]), int(starts[c + 1])
                 sel = keep_s[lo:hi]
                 obs_by_channel[c] = (y_s[lo:hi][sel], x_s[lo:hi][sel])
+        elif args.mask_mode == "spatial-independent":
+            for c in range(len(subchannels)):
+                obs_by_channel[c] = np.nonzero(mask3d[:, :, c])
         else:  # spatial
             my, mx = np.nonzero(mask2d)
             for c in range(len(subchannels)):
@@ -660,16 +762,61 @@ def main(argv=None):
         )
     else:
         dict_source = "EDS cube (joint)"
-        if args.mask_frac is not None and args.mask_mode == "spatial":
-            # Dense-subcube fallback (correct but slower).
-            subcube = np.zeros((shape[0], shape[1], len(subchannels)), dtype=np.int32)
-            subcube[vox["y"], vox["x"], vox["sub"]] = vox["val"]
-            rec_maps, recon_info = reconstruct_joint_dense(
-                subcube, mask2d, elem_subindices,
-                patch_size=args.patch_size, n_iter=args.n_iter, K=args.K,
-                step=args.step, omega=args.omega, device=args.device, seed=args.seed,
-            )
-            del subcube
+        if args.mask_frac is not None and args.mask_mode in ("spatial", "spatial-independent"):
+            # Sparse-direct spatial support (no dense subcube), processed in
+            # channel groups sized to the entry budget so arbitrary ratios
+            # run in bounded memory. Each group is a joint problem over its
+            # subchannels (per-group dictionary); element maps accumulate.
+            if args.mask_mode == "spatial":
+                counts_pc = np.full(len(subchannels), int(mask2d.sum()), dtype=np.int64)
+                mask_arg = mask2d
+            else:
+                counts_pc = mask3d.sum(axis=(0, 1)).astype(np.int64)
+                mask_arg = mask3d
+            groups = channel_groups(counts_pc, args.patch_size, args.step)
+            if len(groups) > 1:
+                print(f"Spatial joint: {len(groups)} channel groups "
+                      f"(entry budget {MAX_PATCH_ENTRIES:,})", flush=True)
+            rec_maps = {name: np.zeros(shape, dtype=np.float32) for name in elem_subindices}
+            infos = []
+            for grp in groups:
+                if not grp:
+                    continue
+                g0 = grp[0]
+                gset = set(grp)
+                elem_g = {}
+                for name, subs in elem_subindices.items():
+                    remapped = [s - g0 for s in subs if s in gset]
+                    if remapped:
+                        elem_g[name] = remapped
+                sel = np.isin(vox["sub"], grp)
+                vox_g = {
+                    "y": vox["y"][sel], "x": vox["x"][sel],
+                    "sub": (vox["sub"][sel] - g0).astype(np.int32),
+                    "val": vox["val"][sel],
+                }
+                mask_g = mask_arg if args.mask_mode == "spatial" else mask_arg[:, :, g0:g0 + len(grp)]
+                support = build_spatial_support(vox_g, shape, len(grp), mask_g)
+                rec_g, info_g = reconstruct_joint(
+                    vox_g, shape, subchannels[g0:g0 + len(grp)], elem_g,
+                    patch_size=args.patch_size, n_iter=args.n_iter, K=args.K,
+                    step=args.step, omega=args.omega, device=args.device,
+                    seed=args.seed, support=support,
+                )
+                del support, vox_g
+                for name in elem_g:
+                    rec_maps[name] += np.asarray(rec_g[name], dtype=np.float32)
+                del rec_g
+                infos.append(info_g)
+            recon_info = {
+                "reconstruction_time_s": float(sum(i.get("reconstruction_time_s", 0.0) for i in infos)),
+                "sampler_time_s": float(sum(i.get("sampler_time_s", 0.0) for i in infos)),
+                "folding_time_s": float(sum(i.get("folding_time_s", 0.0) for i in infos)),
+                "channel_groups": len(infos),
+                "group_size_max": max((len(g) for g in groups), default=0),
+                "losses": infos[-1].get("losses", []) if infos else [],
+                "final_mse": float(infos[-1].get("final_mse", float("nan"))) if infos else float("nan"),
+            }
         else:
             if args.mask_frac is None:
                 support = (vox["y"], vox["x"], vox["sub"], vox["val"])

@@ -96,7 +96,7 @@ def bpfa(
     P = patch_size ** 2 * n_band
     n_patches = len(Itab) * len(Jtab)
     use_sparse = low_memory
-    if use_sparse and Index.nnz > 0.35 * P * n_patches:
+    if use_sparse and device != "gpu" and Index.nnz > 0.35 * P * n_patches:
         X = X.toarray()
         use_sparse = False
 

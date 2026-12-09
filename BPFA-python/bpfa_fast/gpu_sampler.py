@@ -82,8 +82,6 @@ def bpfa_gp_gpu(
     seed: int | None = None,
     verbose: bool = False,
     fixed_A: np.ndarray | None = None,
-    snapshot_iters: set[int] | None = None,
-    snapshots_out: dict | None = None,
 ):
     """Sparse BPFA Gibbs sampler on an Intel XPU device.
 
@@ -257,12 +255,6 @@ def bpfa_gp_gpu(
 
         mse = residual_sq / max(n_obs, 1)
         losses.append(mse)
-        if snapshot_iters is not None and snapshots_out is not None and it in snapshot_iters:
-            snapshots_out[it] = (
-                A_t.T.contiguous().cpu().numpy(),
-                S_t.T.contiguous().cpu().numpy(),
-                Z_t.T.contiguous().cpu().numpy(),
-            )
         if verbose:
             sync()
             print(f"iter: {it:4d}    time: {time.perf_counter() - t0:7.3f}s    mse: {mse:.6g}", flush=True)

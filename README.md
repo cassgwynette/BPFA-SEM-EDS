@@ -14,7 +14,7 @@ application scripts built on top of it.
 | Path | Contents |
 |---|---|
 | `BPFA-python/` | **Current package.** Optimised sampler `bpfa_fast` (CPU + Intel XPU GPU), file readers (`OIread.py`, `SEM-EDS.py`) and reconstruction-comparison drivers (`h5oina_reconstruct.py`, `2d_bpfa_comparison.py`). This is the package to use. |
-| `experiments/` | Non-core drivers kept out of the package folder: sampler self-checks (`selftest.py`), electron GPU reconstruction (`run_electron_gpu_recon.py`), fast-sampler wrapper (`run_electron_comparison_fast.py`). |
+| `experiments/` | Non-core drivers kept out of the package folder: sampler self-checks (`selftest.py`), electron GPU reconstruction (`run_electron_gpu_recon.py`), fast-sampler wrapper (`run_electron_comparison_fast.py`), dwell-time sampling experiment (`dwell_time_sampling.py`). |
 | `BPFA-dep/` | Original reference Python port (package name `bpfa`), kept for comparison and regression tests. Deprecated — prefer `bpfa_fast`. |
 | `BPFA-master/` | MATLAB originals (reference only). |
 | `BPFA-Cpp/` | C++ / OpenCL experiment (separate driver scripts). |
@@ -181,6 +181,12 @@ for om in 1024 100 25 10 5; do
   .venv/bin/python BPFA-python/h5oina_reconstruct.py INPUT.h5oina \
       --elements C O Si Al --omega $om --output figures/omega_$om.png
 done
+
+# Dwell-time sampling (Poisson thinning of counts in every energy channel
+# at several dwell fractions, rather than a spatial mask; add --window-only
+# to restrict to the element windows), with BPFA reconstruction per fraction
+.venv/bin/python experiments/dwell_time_sampling.py INPUT.h5oina \
+    --elements C O Si Al --dwell-fractions 0.02 0.05 0.10 0.20 0.30
 
 # Convergence check: compare reconstructions at increasing iteration counts
 # (training loss plateaus much later than held-out error; see figure below)

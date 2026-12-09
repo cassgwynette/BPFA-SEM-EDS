@@ -52,17 +52,18 @@ import bpfa_fast
 
 rec = bpfa_fast.bpfa(
     Y, mask, patch_size=2,
-    K=128, n_iter=100, omega=n_band,
+    K=128, n_iter=100, omega=10.0,  # spectral GP length-scale in channels
     rng=np.random.default_rng(0),
     dtype=np.float32,   # default
     blas_threads=1,     # default
+    # device="gpu",    # Intel XPU sampler (sparse, float32 only)
 )
 ```
 
 For the original float64 numerics with the default thread pool, use
 `dtype=np.float64, blas_threads=None`. `bpfa_fast.bpfa_gp(...)` exposes the
-sampler directly with the same arguments as `bpfa.bpfa_gp(...)` plus `dtype`
-and `blas_threads`.
+sampler directly with the same arguments as `bpfa.bpfa_gp(...)` plus `dtype`,
+`blas_threads`, `device`, and `fixed_A`.
 
 Numerical self-checks for this sampler live in the repo-level
 `experiments/selftest.py` (kept outside this package folder).

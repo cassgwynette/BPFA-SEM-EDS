@@ -30,6 +30,34 @@ if str(BPFA_DEP) not in sys.path:
 from bpfa import bpfa  # noqa: E402
 from bpfa.bpfa_gp import bpfa_gp as _reference_bpfa_gp  # noqa: E402
 from bpfa.cov_matrix import cov_matrix  # noqa: E402
+from bpfa.vectorize_patch import _patch_origins  # noqa: E402
+
+
+def _check_mask_budget(mask, n_channels, patch_size, step):
+    """Reject masks whose patch support would exceed the entry budget.
+
+    A spatial mask on a many-channel cube expands to
+    pixels x channels x patch-overlaps patch entries; rejecting such
+    supports up front avoids OOM-killing mid-sampling.
+    """
+    if mask is None:
+        return
+    m = np.asarray(mask)
+    if m.ndim == 2:
+        n_obs_vox = int(np.count_nonzero(m)) * int(n_channels)
+    elif m.ndim == 3:
+        n_obs_vox = int(np.count_nonzero(m))
+    else:
+        return  # bpfa() validates ndim itself
+    per_voxel = max(1.0, (float(patch_size) / float(max(step, 1))) ** 2)
+    est_entries = int(n_obs_vox * per_voxel)
+    if est_entries > 100_000_000:
+        raise ValueError(
+            f"mask would create ~{est_entries:,} patch entries "
+            f"(budget 100,000,000); lower the mask ratio, increase "
+            f"step, use mask=None (infer nonzero entries) for sparse "
+            f"EDS data, or subsample nonzero voxels (count mode)"
+        )
 
 
 def load_sem_eds_hspy(path: str | Path):
@@ -103,6 +131,8 @@ def bpfa_reconstruct_sem_eds(
 
     if omega is None:
         omega = float(cube.shape[2])
+
+    _check_mask_budget(mask, cube.shape[2], patch_size, step)
 
     return bpfa(
         cube,
@@ -205,8 +235,14 @@ def _bin_electron_to_shape(electron: np.ndarray, target_shape) -> np.ndarray:
     return electron[: h * fy, : w * fx].reshape(h, fy, w, fx).mean(axis=(1, 3))
 
 
-def _active_patch_origins(ys, xs, n1, n2, patch_size):
-    """Unique patch origins covering any of the observed voxels ``(ys, xs)``."""
+def _active_patch_origins(ys, xs, n1, n2, patch_size, step=1):
+    """Unique patch-origin coordinates covering any observed voxel.
+
+    Origins follow ``_patch_origins`` (stride ``step``, last valid origin
+    always included), matching ``vectorize_patch``.
+    """
+    origins_y = _patch_origins(n1, patch_size, step)
+    origins_x = _patch_origins(n2, patch_size, step)
     offs = np.arange(patch_size)
     oy = np.broadcast_to(
         (ys[:, None] - offs[None, :])[:, :, None], (ys.size, patch_size, patch_size)
@@ -214,20 +250,19 @@ def _active_patch_origins(ys, xs, n1, n2, patch_size):
     ox = np.broadcast_to(
         (xs[:, None] - offs[None, :])[:, None, :], (ys.size, patch_size, patch_size)
     ).ravel()
-    valid = (
-        (oy >= 0)
-        & (oy <= n1 - patch_size)
-        & (ox >= 0)
-        & (ox <= n2 - patch_size)
-    )
-    oy, ox = oy[valid], ox[valid]
-    width = n2 - patch_size + 1
-    codes = np.unique(oy.astype(np.int64) * width + ox.astype(np.int64))
-    return (codes // width).astype(np.int64), (codes % width).astype(np.int64)
+    lut_y = -np.ones(n1, dtype=np.int64); lut_y[origins_y] = np.arange(origins_y.size)
+    lut_x = -np.ones(n2, dtype=np.int64); lut_x[origins_x] = np.arange(origins_x.size)
+    valid = (oy >= 0) & (oy < n1) & (ox >= 0) & (ox < n2)
+    oi = lut_y[np.clip(oy, 0, n1 - 1)]
+    oj = lut_x[np.clip(ox, 0, n2 - 1)]
+    valid &= (oi >= 0) & (oj >= 0)
+    codes = np.unique(oj[valid] * origins_y.size + oi[valid])
+    return origins_y[codes % origins_y.size], origins_x[codes // origins_y.size]
 
 
 def _reconstruct_single_band_active(
-    band_data, provided_mask, A_spatial, patch_size, n_iter, rng, gp_fn, R_single
+    band_data, provided_mask, A_spatial, patch_size, n_iter, rng, gp_fn, R_single,
+    step=1,
 ):
     """Reconstruct one EDS channel with a fixed spatial dictionary.
 
@@ -253,7 +288,7 @@ def _reconstruct_single_band_active(
     if ys.size == 0:
         return np.zeros((n1, n2), dtype=np.float32), np.empty(0, dtype=float)
 
-    Oy, Ox = _active_patch_origins(ys, xs, n1, n2, ps)
+    Oy, Ox = _active_patch_origins(ys, xs, n1, n2, ps, step)
     n_active = int(Oy.size)
     p_s = ps * ps
     # Spatial layout matches vectorize_patch: index s = dj*ps + di.
@@ -497,6 +532,7 @@ def process_sem_eds_hspy(
                 rng,
                 _gp_fn,
                 R_single,
+                step=step,
             )
             if band_losses.size:
                 n_nonempty += 1
@@ -513,6 +549,7 @@ def process_sem_eds_hspy(
             losses = [0.0]
         dictionary_source = str(electron_image_path)
     else:
+        _check_mask_budget(mask, cube_shape[2], patch_size, step)
         holder = [cube]
         del cube
         if use_fast:
