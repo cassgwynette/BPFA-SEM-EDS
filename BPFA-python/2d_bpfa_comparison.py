@@ -65,8 +65,14 @@ DEFAULT_INPUT = (
 # Image loading
 # ---------------------------------------------------------------------------
 
-def _as_image_array(arr: np.ndarray, page: int) -> np.ndarray:
-    """Normalise a loaded array to (y, x) grayscale or (y, x, 3) colour."""
+def _as_image_array(arr: np.ndarray, page: int, allow_stack: bool = True) -> np.ndarray:
+    """Normalise a loaded array to (y, x) grayscale or (y, x, 3) colour.
+
+    ``allow_stack`` permits interpreting a 3-D array whose last axis is
+    not a colour axis as a stack of grayscale pages (``arr[page]``).
+    HyperSpy spectrum images pass ``allow_stack=False`` so a misdirected
+    EDS cube raises instead of silently becoming a bogus grayscale row.
+    """
     arr = np.asarray(arr)
     # Drop singleton dimensions (but keep a trailing colour axis).
     while arr.ndim > 3:
@@ -81,6 +87,13 @@ def _as_image_array(arr: np.ndarray, page: int) -> np.ndarray:
             return arr[:, :, 0].astype(np.float32)
         if arr.shape[-1] in (3, 4):
             return arr[:, :, :3].astype(np.float32)  # drop alpha if present
+        if not allow_stack:
+            raise ValueError(
+                f"Expected a 2-D image signal, got data shape {arr.shape} "
+                f"(last axis of {arr.shape[-1]} is neither a colour axis nor "
+                f"a singleton). For spectrum images use h5oina_reconstruct.py "
+                f"or SEM-EDS.py instead."
+            )
         # Stack of grayscale pages (e.g. multi-page TIFF via tifffile).
         if 0 <= page < arr.shape[0]:
             return arr[page].astype(np.float32)
@@ -111,7 +124,7 @@ def load_image(path: str | Path, page: int = 0) -> np.ndarray:
             data = np.asarray(signal.data)
         finally:
             del signal
-        return _as_image_array(data, page)
+        return _as_image_array(data, page, allow_stack=False)
 
     if suffix == ".npy":
         return _as_image_array(np.load(str(path)), page)

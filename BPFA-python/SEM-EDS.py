@@ -198,7 +198,7 @@ def _observed_stats(cube: np.ndarray, mask: np.ndarray | None) -> tuple[int, flo
 
 
 def _load_fast_bpfa():
-    """Import the BPFA-improve (``bpfa_fast``) callables, adding its path."""
+    """Import the ``bpfa_fast`` callables, adding its path."""
     fast_dir = REPO_ROOT / "BPFA-python"
     if str(fast_dir) not in sys.path:
         sys.path.insert(0, str(fast_dir))
@@ -374,7 +374,7 @@ def process_sem_eds_hspy(
         Gibbs iterations for reconstructing the EDS cube with a fixed
         dictionary. Defaults to ``n_iter``.
     use_fast:
-        If ``True``, use the BPFA-improve sampler (``bpfa_fast``: float32,
+        If ``True``, use the ``bpfa_fast`` sampler (float32,
         bounded BLAS threads, Cholesky solves) for dictionary learning and for
         the fixed-dictionary EDS reconstruction.
 
@@ -447,7 +447,7 @@ def process_sem_eds_hspy(
                 )
 
             print(
-                f"Learning dictionary from electron image (BPFA-improve): "
+                f"Learning dictionary from electron image (bpfa_fast): "
                 f"{electron_image_path} (shape={electron_norm.shape}, "
                 f"n_iter={e_n_iter}, K={K}, step={e_step}, scale={electron_scale:.6g})"
             )
@@ -641,7 +641,7 @@ def main():
     parser.add_argument(
         "--fast",
         action="store_true",
-        help="Use the BPFA-improve sampler (bpfa_fast) for speed.",
+        help="Use the bpfa_fast sampler for speed.",
     )
     parser.add_argument(
         "--electron-image",

@@ -67,8 +67,7 @@ sampler directly with the same arguments as `bpfa.bpfa_gp(...)` plus `dtype`,
 
 Numerical self-checks for this sampler live in the repo-level
 `experiments/selftest.py` (kept outside this package folder).
-Benchmark/prototype scripts have been removed; historical timings are
-summarised in the repository README.
+Benchmark/prototype scripts have been removed.
 
 ## GPU backend (Intel Arc B390, optional)
 

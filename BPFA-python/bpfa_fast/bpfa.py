@@ -55,6 +55,8 @@ def bpfa(
     (sparse, float32 only).  See :func:`bpfa_fast.bpfa_gp`.
     """
     Y = np.asarray(Y)
+    if Y.ndim not in (2, 3):
+        raise ValueError(f"Y must be 2D (image) or 3D (cube), got shape {Y.shape}.")
 
     squeeze = Y.ndim == 2
     if Y.ndim == 2:

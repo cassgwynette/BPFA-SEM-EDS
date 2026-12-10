@@ -14,7 +14,7 @@ application scripts built on top of it.
 | Path | Contents |
 |---|---|
 | `BPFA-python/` | **Current package.** Optimised sampler `bpfa_fast` (CPU + Intel XPU GPU), file readers (`OIread.py`, `SEM-EDS.py`) and reconstruction-comparison drivers (`h5oina_reconstruct.py`, `2d_bpfa_comparison.py`). This is the package to use. |
-| `experiments/` | Non-core drivers kept out of the package folder: sampler self-checks (`selftest.py`), electron GPU reconstruction (`run_electron_gpu_recon.py`), fast-sampler wrapper (`run_electron_comparison_fast.py`), dwell-time sampling experiment (`dwell_time_sampling.py`). |
+| `experiments/` | Non-core drivers kept out of the package folder: sampler self-checks (`selftest.py`), electron GPU reconstruction (`run_electron_gpu_recon.py`), fast-sampler wrapper (`run_electron_comparison_fast.py`), dwell-time sampling experiment (`dwell_time_sampling.py`), dense-cube spatial-mask investigation (`dense_spatial_mask.py`). |
 | `BPFA-dep/` | Original reference Python port (package name `bpfa`), kept for comparison and regression tests. Deprecated — prefer `bpfa_fast`. |
 | `BPFA-master/` | MATLAB originals (reference only). |
 | `BPFA-Cpp/` | C++ / OpenCL experiment (separate driver scripts). |
@@ -129,7 +129,11 @@ uv sync --extra gpu
 ```
 
 Useful options: `--mask-mode spatial` (subsample pixels instead of nonzero
-voxels), `--omega` (spectral GP length-scale in channels, joint mode),
+voxels; `spatial-independent` uses an independent pixel mask per channel),
+`--omega` (spectral GP length-scale in channels, joint mode),
+`--dict-max-patches` / `--patch-batch` (patch subset size for dictionary
+learning / inference batch size in spatial joint mode — large masks run in
+bounded memory via patch batching, channels are never split),
 `--device gpu`, `--crop N` (top-left square crop for quick tests), and
 `--output PATH` for the figure. Run with `--help` for the full list.
 
@@ -168,7 +172,7 @@ voxels), `--omega` (spectral GP length-scale in channels, joint mode),
 
 # Any 2-D grayscale/colour image (TIFF/PNG/JPEG/NPY/HSPY) with random masks
 # (2/5/10/20/30% observed -> comparison figure)
-../.venv/bin/python 2d_bpfa_comparison.py \
+.venv/bin/python BPFA-python/2d_bpfa_comparison.py \
     --input path/to/image.tiff --iter 20 --step 4 --K 64 --patch-size 8 --seed 0
 # (the electron-image .hspy default input works unchanged; see --help)
 ```
@@ -185,6 +189,7 @@ done
 # Dwell-time sampling (Poisson thinning of counts in every energy channel
 # at several dwell fractions, rather than a spatial mask; add --window-only
 # to restrict to the element windows), with BPFA reconstruction per fraction
+# and per-panel PSNR vs the original maps in the figure
 .venv/bin/python experiments/dwell_time_sampling.py INPUT.h5oina \
     --elements C O Si Al --dwell-fractions 0.02 0.05 0.10 0.20 0.30
 

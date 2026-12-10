@@ -17,9 +17,11 @@ Options
   ``--mask-mode count`` (default) subsamples nonzero voxels;
   ``--mask-mode spatial`` subsamples pixels (same 2D mask in every
   channel); ``--mask-mode spatial-independent`` subsamples pixels
-  independently in every channel. Spatial joint reconstruction splits
-  channels into budget-sized groups so arbitrary ratios run in bounded
-  memory (per-group dictionaries).
+  independently in every channel. Spatial joint reconstruction learns
+  the dictionary on a subset of patches (``--dict-max-patches``) and
+  reconstructs the remaining patches in batches (``--patch-batch``) with
+  it fixed, so arbitrary ratios run in bounded memory without splitting
+  channels (channel coupling preserved).
 - Dictionary: with ``--train-electron`` a spatial dictionary is learned
   from the electron image stored in the same file and held fixed while
   each selected energy channel is reconstructed independently.
@@ -90,25 +92,6 @@ def estimate_patch_entries(n_voxels, patch_size, step):
         return 0
     per_voxel = max(1.0, (float(patch_size) / float(max(step, 1))) ** 2)
     return int(n_voxels * per_voxel)
-
-
-def channel_groups(counts_per_ch, patch_size, step):
-    """Greedy channel groups whose patch-entry estimates fit the budget."""
-    factor = max(1.0, (float(patch_size) / float(max(step, 1))) ** 2)
-    groups = []
-    cur = []
-    cur_est = 0.0
-    for c, nv in enumerate(counts_per_ch):
-        e = float(nv) * factor
-        if cur and cur_est + e > MAX_PATCH_ENTRIES:
-            groups.append(cur)
-            cur = []
-            cur_est = 0.0
-        cur.append(c)
-        cur_est += e
-    if cur:
-        groups.append(cur)
-    return groups
 
 
 # ---------------------------------------------------------------------------
@@ -416,52 +399,192 @@ def reconstruct_per_channel(vox, shape, subchannels, elem_subindices, A_e,
 # Reconstruction: joint (dictionary learned from the EDS subcube)
 # ---------------------------------------------------------------------------
 
-def build_spatial_support(vox, shape, n_sub, mask):
-    """Voxel support for a spatial mask over the selected subchannels.
+def _sorted_voxel_lookup(vox, shape, n_sub):
+    """Sorted (key, value) arrays for O(log n) voxel lookups by flat key."""
+    nx = shape[1]
+    keys = ((vox["y"].astype(np.int64) * nx + vox["x"].astype(np.int64)) * n_sub
+            + vox["sub"].astype(np.int64))
+    order = np.argsort(keys, kind="stable")
+    return keys[order], np.asarray(vox["val"][order], dtype=np.float32)
 
-    ``mask`` is either 2D ``(ny, nx)`` (same pixels in every subchannel)
-    or 3D ``(ny, nx, n_sub)`` (independent mask per subchannel). Every
-    masked voxel contributes one entry (values from the nonzero-voxel
-    list, zero where no count was recorded). Avoids materialising a
-    dense subcube; callers must budget-check the size with
-    :func:`estimate_patch_entries` first.
+
+def _patch_support_for_patches(vox_keys, vox_vals, shape, n_sub, mask, Oy, Ox, ps):
+    """Sparse ``(X, Index)`` for the given patch origins under a spatial mask.
+
+    ``mask`` is 2D ``(ny, nx)`` (same pixels every channel) or 3D
+    ``(ny, nx, n_sub)`` (independent per channel). Columns of the result
+    are the patches in the order given by ``Oy``/``Ox`` (local indices).
+    Masked voxels with no recorded count contribute explicit zero entries.
     """
     ny, nx = shape
+    P_s = ps * ps
     mask = np.asarray(mask)
-    if mask.ndim == 3:
-        ys64, xs64, ss64 = np.nonzero(mask)
-        if ys64.size == 0:
-            z = np.empty(0, dtype=np.int32)
-            return z, z.copy(), z.copy(), np.empty(0, dtype=np.float32)
-        ys = ys64.astype(np.int32); xs = xs64.astype(np.int32); ss = ss64.astype(np.int32)
-        vs = np.zeros(ys64.size, dtype=np.float32)
-        vy, vx, vsub, vval = vox["y"], vox["x"], vox["sub"], vox["val"]
-        if vy.size:
-            keep = mask[vy, vx, vsub]
-            if np.any(keep):
-                sup_keys = (ys64.astype(np.int64) * nx + xs64) * n_sub + ss64
-                vox_keys = (vy[keep].astype(np.int64) * nx + vx[keep]) * n_sub + vsub[keep]
-                pos = np.searchsorted(sup_keys, vox_keys)
-                vs[pos] = vval[keep].astype(np.float32)
-        return ys, xs, ss, vs
-    mask2d = mask
-    my, mx = np.nonzero(mask2d)
-    m = my.size
-    if m == 0:
-        z = np.empty(0, dtype=np.int32)
-        return z, z.copy(), z.copy(), np.empty(0, dtype=np.float32)
-    ys = np.repeat(my.astype(np.int32), n_sub)
-    xs = np.repeat(mx.astype(np.int32), n_sub)
-    ss = np.tile(np.arange(n_sub, dtype=np.int32), m)
-    vs = np.zeros(m * n_sub, dtype=np.float32)
-    vy, vx, vsub, vval = vox["y"], vox["x"], vox["sub"], vox["val"]
-    if vy.size:
-        keep = mask2d[vy, vx]
-        if np.any(keep):
-            pix_keys = my.astype(np.int64) * nx + mx.astype(np.int64)
-            pos = np.searchsorted(pix_keys, vy[keep].astype(np.int64) * nx + vx[keep])
-            vs[pos.astype(np.int64) * n_sub + vsub[keep]] = vval[keep].astype(np.float32)
-    return ys, xs, ss, vs
+    rows_l, cols_l, vals_l = [], [], []
+    ar_sub = np.arange(n_sub)
+    for dj in range(ps):
+        for di in range(ps):
+            s_idx = dj * ps + di
+            yy = Oy + di
+            xx = Ox + dj
+            if mask.ndim == 2:
+                p_local = np.flatnonzero(mask[yy, xx])
+                if p_local.size == 0:
+                    continue
+                subs = np.tile(ar_sub, p_local.size)
+                patch_local = np.repeat(p_local, n_sub)
+                entry_keys = ((np.repeat(yy[p_local], n_sub).astype(np.int64) * nx
+                               + np.repeat(xx[p_local], n_sub).astype(np.int64))
+                              * n_sub + subs).astype(np.int64)
+            else:
+                patch_local, subs = np.nonzero(mask[yy, xx, :])
+                if patch_local.size == 0:
+                    continue
+                entry_keys = ((yy[patch_local].astype(np.int64) * nx + xx[patch_local].astype(np.int64))
+                              * n_sub + subs).astype(np.int64)
+            vals = np.zeros(entry_keys.size, dtype=np.float32)
+            if vox_keys.size:
+                pos = np.searchsorted(vox_keys, entry_keys)
+                pos_clip = np.minimum(pos, vox_keys.size - 1)
+                found = vox_keys[pos_clip] == entry_keys
+                vals[found] = vox_vals[pos_clip[found]]
+            rows_l.append((subs.astype(np.int64) * P_s + s_idx).astype(np.int32))
+            cols_l.append(patch_local.astype(np.int32))
+            vals_l.append(vals)
+    shape_x = (P_s * n_sub, int(Oy.size))
+    if not rows_l:
+        empty = sp.csc_matrix(shape_x, dtype=np.float32)
+        return empty, sp.csc_matrix(shape_x, dtype=bool)
+    rows = np.concatenate(rows_l); cols = np.concatenate(cols_l); vals = np.concatenate(vals_l)
+    X = sp.coo_matrix((vals, (rows, cols)), shape=shape_x).tocsc()
+    Index = sp.coo_matrix(
+        (np.ones(rows.size, dtype=bool), (rows, cols)), shape=shape_x
+    ).tocsc()
+    return X, Index
+
+
+def reconstruct_joint_spatial_patchgrouped(vox, shape, subchannels, elem_subindices,
+                                           mask, *, patch_size, n_iter, K, step,
+                                           omega, device, seed,
+                                           dict_max_patches, patch_batch):
+    """Joint spatial-mask reconstruction via patch-subset dictionary learning.
+
+    Phase 1 learns the full-channel dictionary on a uniform subset of at
+    most ``dict_max_patches`` patch columns (all channels intact, so the
+    model is the whole-cube joint model).  Phase 2 infers codes for all
+    patches in batches of ``patch_batch`` with the dictionary fixed
+    (hyperparameters are re-estimated per batch — patches are otherwise
+    conditionally independent given the dictionary).  Memory is bounded
+    by the subset/batch sizes for arbitrary mask ratios, with no channel
+    splitting.
+    """
+    ny, nx = shape
+    ps = patch_size
+    P_s = ps * ps
+    n_sub = len(subchannels)
+    if dict_max_patches <= 0 or patch_batch <= 0:
+        raise ValueError("dict_max_patches and patch_batch must be positive.")
+    origins_y = _patch_origins(ny, ps, step)
+    origins_x = _patch_origins(nx, ps, step)
+    Ni, Nj = origins_y.size, origins_x.size
+    N = Ni * Nj
+    col_idx = np.arange(N, dtype=np.int64)
+    Oy_all = origins_y[col_idx % Ni]
+    Ox_all = origins_x[col_idx // Ni]
+    del col_idx
+    mask = np.asarray(mask)
+    vox_keys, vox_vals = _sorted_voxel_lookup(vox, shape, n_sub)
+    R, _ron, _rn = cov_matrix(
+        np.arange(1, n_sub + 1, dtype=float), float(omega), ps,
+        np.zeros(P_s * n_sub, dtype=bool),
+    )
+
+    # --- Phase 1: dictionary on a patch subset ------------------------------
+    rng_sub = np.random.default_rng(seed + 4242)
+    if N > dict_max_patches:
+        subset = np.sort(rng_sub.choice(N, size=int(dict_max_patches), replace=False))
+    else:
+        subset = np.arange(N)
+    Xsub, Isub = _patch_support_for_patches(
+        vox_keys, vox_vals, shape, n_sub, mask, Oy_all[subset], Ox_all[subset], ps)
+    if Isub.nnz > MAX_PATCH_ENTRIES and subset.size > 1:
+        per_patch = max(1.0, Isub.nnz / max(subset.size, 1))
+        allowed = max(1, int(MAX_PATCH_ENTRIES / per_patch))
+        print(f"Dictionary subset trimmed {subset.size} -> {allowed} patches "
+              f"to fit entry budget {MAX_PATCH_ENTRIES:,}", flush=True)
+        subset = subset[:allowed]
+        Xsub, Isub = _patch_support_for_patches(
+            vox_keys, vox_vals, shape, n_sub, mask, Oy_all[subset], Ox_all[subset], ps)
+    if Isub.nnz == 0:
+        raise ValueError("No observed entries in dictionary patch subset; "
+                         "increase --dict-max-patches or --mask-frac.")
+    print(f"Learning dictionary on {subset.size}/{N} patches "
+          f"(nnz={Isub.nnz:,}, omega={omega:g})", flush=True)
+    t0 = time.perf_counter()
+    A, _S, _Z, _tao, dict_losses = bpfa_fast.bpfa_gp(
+        Xsub, Isub, R, K, ps, n_iter, rng=np.random.default_rng(seed),
+        method="sparse", device=device, verbose=True, fixed_A=None,
+    )
+    t_dict = time.perf_counter() - t0
+    del Xsub, Isub, _S, _Z
+    A = np.asarray(A)
+
+    # --- Phase 2: batched fixed-dictionary inference over all patches -----
+    offsets = [(s % ps, s // ps) for s in range(P_s)]  # s = dj*ps + di
+    count_flat = np.zeros(ny * nx, dtype=np.int64)
+    for di, dj in offsets:
+        count_flat += np.bincount((Oy_all + di) * nx + (Ox_all + dj), minlength=ny * nx)
+    acc = {name: np.zeros(ny * nx, dtype=np.float64) for name in elem_subindices}
+    w_num, w_den = 0.0, 0
+    n_batches = 0
+    t_inf0 = time.perf_counter()
+    for start in range(0, N, int(patch_batch)):
+        end = min(start + int(patch_batch), N)
+        cols_idx = np.arange(start, end)
+        Oy_b, Ox_b = Oy_all[cols_idx], Ox_all[cols_idx]
+        Xb, Ib = _patch_support_for_patches(
+            vox_keys, vox_vals, shape, n_sub, mask, Oy_b, Ox_b, ps)
+        if Ib.nnz == 0:
+            continue
+        _A, Sb, Zb, _t, losses_b = bpfa_fast.bpfa_gp(
+            Xb, Ib, R, int(A.shape[1]), ps, n_iter,
+            rng=np.random.default_rng(seed + 999983 + n_batches),
+            method="sparse", device=device, verbose=False, fixed_A=A,
+        )
+        ZS_T = np.ascontiguousarray((np.asarray(Sb) * np.asarray(Zb)).T)
+        w_num += float(losses_b[-1]) * int(Ib.nnz)
+        w_den += int(Ib.nnz)
+        for name, subs in elem_subindices.items():
+            for c in subs:
+                patch_rec = A[c * P_s:(c + 1) * P_s] @ ZS_T
+                for s, (di, dj) in enumerate(offsets):
+                    acc[name] += np.bincount(
+                        (Oy_b + di) * nx + (Ox_b + dj),
+                        weights=np.asarray(patch_rec[s], dtype=np.float64),
+                        minlength=ny * nx,
+                    )
+                del patch_rec
+        del Xb, Ib, Sb, Zb, ZS_T
+        n_batches += 1
+        print(f"  patch batch {n_batches}: patches {start}-{end}/{N} "
+              f"elapsed {time.perf_counter() - t_inf0:.1f}s", flush=True)
+    t_inf = time.perf_counter() - t_inf0
+
+    elem_maps = {}
+    for name in elem_subindices:
+        m = np.zeros(ny * nx, dtype=np.float32)
+        nz = count_flat > 0
+        m[nz] = (acc[name][nz] / count_flat[nz]).astype(np.float32)
+        elem_maps[name] = m.reshape(ny, nx)
+    info = {"sampler_time_s": t_dict + t_inf,
+            "dictionary_time_s": t_dict, "inference_time_s": t_inf,
+            "reconstruction_time_s": t_dict + t_inf,
+            "losses": [float(v) for v in dict_losses],
+            "final_mse": float(w_num / w_den) if w_den else float("nan"),
+            "dict_patches_used": int(subset.size),
+            "patch_batches": int(n_batches),
+            "patch_batch": int(patch_batch)}
+    return elem_maps, info
+
 
 
 def reconstruct_joint(vox, shape, subchannels, elem_subindices, *,
@@ -577,25 +700,56 @@ def _robust_vmax(data, q):
     return hi if hi > 0 else 1.0
 
 
-def make_figure(orig_maps, sparse_maps, rec_maps, elem_meta, title, output_path, dpi=200):
+def make_figure(orig_maps, sparse_maps, rec_maps, elem_meta, title, output_path, dpi=200,
+                electron_image=None):
     elements = list(orig_maps)
     rows = [("Original", orig_maps, 0.35, 99.9)]
     if sparse_maps is not None:
         rows.append(("Sparse sample", sparse_maps, 0.5, 99.9))
     rows.append(("BPFA reconstruction", rec_maps, 0.7, 99.5))
     n_rows = len(rows)
-    fig, axes = plt.subplots(
-        n_rows, len(elements),
-        figsize=(4.2 * len(elements), 3.4 * n_rows + 1.2),
-        constrained_layout=True, squeeze=False,
-    )
+    n_el = len(elements)
+    if electron_image is not None:
+        fig = plt.figure(figsize=(4.2 * n_el + 3.6, 3.4 * n_rows + 1.4))
+        gs = fig.add_gridspec(
+            n_rows, n_el + 1, width_ratios=[1.3] + [1.0] * n_el,
+            hspace=0.45, wspace=0.22, top=0.80, bottom=0.05,
+        )
+        # Tight inset axes with the electron image's own aspect ratio,
+        # centred vertically in the first column (spanning all rows).
+        _pos = gs[:, 0].get_position(fig)
+        _fig_w, _fig_h = fig.get_size_inches()
+        _img_aspect = electron_image.shape[1] / max(1, electron_image.shape[0])
+        _h_frac = _pos.width * (_fig_w / _fig_h) / _img_aspect
+        _y0 = _pos.y0 + max(0.0, (_pos.height - _h_frac) / 2.0)
+        ax_e = fig.add_axes([_pos.x0, _y0, _pos.width, _h_frac])
+        _finite = electron_image[np.isfinite(electron_image)]
+        _vmin = float(np.percentile(_finite, 1)) if _finite.size else 0.0
+        _vmax = float(np.percentile(_finite, 99.5)) if _finite.size else 1.0
+        if _vmax <= _vmin:
+            _vmax = _vmin + 1.0
+        _norm_e = PowerNorm(gamma=0.6, vmin=_vmin, vmax=_vmax)
+        _im_e = ax_e.imshow(electron_image, cmap="gray", norm=_norm_e,
+                            origin="upper", interpolation="nearest", aspect="equal")
+        ax_e.set_title("Electron image", fontsize=11)
+        ax_e.set_xticks([]); ax_e.set_yticks([])
+        _cbar_e = fig.colorbar(_im_e, ax=ax_e, location="right", fraction=0.05, pad=0.02)
+        _cbar_e.set_label("electron counts (AU)", fontsize=8)
+        _cbar_e.ax.tick_params(labelsize=7)
+        axes = [[fig.add_subplot(gs[r, c + 1]) for c in range(n_el)] for r in range(n_rows)]
+    else:
+        fig, axes = plt.subplots(
+            n_rows, n_el,
+            figsize=(4.2 * n_el, 3.4 * n_rows + 1.2),
+            constrained_layout=True, squeeze=False,
+        )
     for col, name in enumerate(elements):
         energy, family = elem_meta[name]
         for row, (label, maps, gamma, q) in enumerate(rows):
             data = maps[name]
             vmax = _robust_vmax(data, q=q)
             norm = PowerNorm(gamma=gamma, vmin=0.0, vmax=vmax)
-            ax = axes[row, col]
+            ax = axes[row][col]
             im = ax.imshow(data, cmap="inferno", norm=norm, origin="upper",
                            interpolation="nearest", aspect="equal")
             ax.set_xticks([]); ax.set_yticks([])
@@ -652,8 +806,17 @@ def main(argv=None):
                         help="Patch stride for electron dictionary training (default: 2)")
     parser.add_argument("--omega", type=float, default=10.0,
                         help="Spectral GP length-scale in channels (joint mode only; default: 10)")
+    parser.add_argument("--dict-max-patches", type=int, default=100_000,
+                        help="Patch columns used to learn the dictionary in spatial joint mode (default: 100000)")
+    parser.add_argument("--patch-batch", type=int, default=65_536,
+                        help="Patches per inference batch in spatial joint mode (default: 65536)")
     parser.add_argument("--device", choices=["cpu", "gpu"], default="cpu")
     parser.add_argument("--output", default=None, help="Figure path (default: figures/<stem>_bpfa_comparison.png)")
+    parser.add_argument("--title-prefix", default=None,
+                        help="Optional first title line prefix, replacing '<filename>, <voltage> kV' "
+                             "(e.g. 'SEM-EDS: original vs BPFA reconstruction — Almandine Garnet, 10 kV')")
+    parser.add_argument("--no-electron-panel", action="store_true",
+                        help="Do not show the electron image panel on the left of the figure")
     parser.add_argument("--dpi", type=int, default=200)
     args = parser.parse_args(argv)
 
@@ -682,6 +845,11 @@ def main(argv=None):
         hdr = eds_grp["Header"]
         ny_full = int(OIread._scalar(hdr.get("Y Cells"), 1))
         nx_full = int(OIread._scalar(hdr.get("X Cells"), 1))
+        beam_kv = OIread._scalar(hdr.get("Beam Voltage"), None)
+    try:
+        beam_kv_float = float(beam_kv) if beam_kv is not None else None
+    except (TypeError, ValueError):
+        beam_kv_float = None
     crop = (min(args.crop, ny_full), min(args.crop, nx_full)) if args.crop else None
     vox = extract_voxels(input_path, args.slice, subchannels, crop=crop)
     shape = vox["shape"]
@@ -725,9 +893,9 @@ def main(argv=None):
 
     # --- Reconstruction -----------------------------------------------------
     train_time = 0.0
-    train_losses = []
+    _train_losses = []
     if args.train_electron:
-        A_e, train_time, train_losses, escale = train_electron_dictionary(
+        A_e, train_time, _train_losses, escale = train_electron_dictionary(
             input_path, args.slice, shape,
             patch_size=args.patch_size, K=args.K,
             n_iter=args.n_iter if args.electron_iter is None else args.electron_iter,
@@ -763,60 +931,18 @@ def main(argv=None):
     else:
         dict_source = "EDS cube (joint)"
         if args.mask_frac is not None and args.mask_mode in ("spatial", "spatial-independent"):
-            # Sparse-direct spatial support (no dense subcube), processed in
-            # channel groups sized to the entry budget so arbitrary ratios
-            # run in bounded memory. Each group is a joint problem over its
-            # subchannels (per-group dictionary); element maps accumulate.
-            if args.mask_mode == "spatial":
-                counts_pc = np.full(len(subchannels), int(mask2d.sum()), dtype=np.int64)
-                mask_arg = mask2d
-            else:
-                counts_pc = mask3d.sum(axis=(0, 1)).astype(np.int64)
-                mask_arg = mask3d
-            groups = channel_groups(counts_pc, args.patch_size, args.step)
-            if len(groups) > 1:
-                print(f"Spatial joint: {len(groups)} channel groups "
-                      f"(entry budget {MAX_PATCH_ENTRIES:,})", flush=True)
-            rec_maps = {name: np.zeros(shape, dtype=np.float32) for name in elem_subindices}
-            infos = []
-            for grp in groups:
-                if not grp:
-                    continue
-                g0 = grp[0]
-                gset = set(grp)
-                elem_g = {}
-                for name, subs in elem_subindices.items():
-                    remapped = [s - g0 for s in subs if s in gset]
-                    if remapped:
-                        elem_g[name] = remapped
-                sel = np.isin(vox["sub"], grp)
-                vox_g = {
-                    "y": vox["y"][sel], "x": vox["x"][sel],
-                    "sub": (vox["sub"][sel] - g0).astype(np.int32),
-                    "val": vox["val"][sel],
-                }
-                mask_g = mask_arg if args.mask_mode == "spatial" else mask_arg[:, :, g0:g0 + len(grp)]
-                support = build_spatial_support(vox_g, shape, len(grp), mask_g)
-                rec_g, info_g = reconstruct_joint(
-                    vox_g, shape, subchannels[g0:g0 + len(grp)], elem_g,
-                    patch_size=args.patch_size, n_iter=args.n_iter, K=args.K,
-                    step=args.step, omega=args.omega, device=args.device,
-                    seed=args.seed, support=support,
-                )
-                del support, vox_g
-                for name in elem_g:
-                    rec_maps[name] += np.asarray(rec_g[name], dtype=np.float32)
-                del rec_g
-                infos.append(info_g)
-            recon_info = {
-                "reconstruction_time_s": float(sum(i.get("reconstruction_time_s", 0.0) for i in infos)),
-                "sampler_time_s": float(sum(i.get("sampler_time_s", 0.0) for i in infos)),
-                "folding_time_s": float(sum(i.get("folding_time_s", 0.0) for i in infos)),
-                "channel_groups": len(infos),
-                "group_size_max": max((len(g) for g in groups), default=0),
-                "losses": infos[-1].get("losses", []) if infos else [],
-                "final_mse": float(infos[-1].get("final_mse", float("nan"))) if infos else float("nan"),
-            }
+            # Patch-grouped joint reconstruction: dictionary learned on a
+            # patch subset (all channels intact), then all patches inferred
+            # in batches with it fixed. Bounded memory for arbitrary ratios.
+            mask_arg = mask2d if args.mask_mode == "spatial" else mask3d
+            rec_maps, recon_info = reconstruct_joint_spatial_patchgrouped(
+                vox, shape, subchannels, elem_subindices, mask_arg,
+                patch_size=args.patch_size, n_iter=args.n_iter, K=args.K,
+                step=args.step, omega=args.omega, device=args.device,
+                seed=args.seed,
+                dict_max_patches=args.dict_max_patches,
+                patch_batch=args.patch_batch,
+            )
         else:
             if args.mask_frac is None:
                 support = (vox["y"], vox["x"], vox["sub"], vox["val"])
@@ -842,14 +968,28 @@ def main(argv=None):
 
     recon_time = float(recon_info.get("reconstruction_time_s", 0.0))
     mask_desc = "none" if args.mask_frac is None else f"{args.mask_frac:.0%} ({args.mask_mode})"
+    if args.title_prefix:
+        title_head = args.title_prefix
+    else:
+        kv_str = f"{beam_kv_float:g} kV" if beam_kv_float is not None else "unknown voltage"
+        title_head = f"{input_path.name}, {kv_str}"
+    # Electron image panel (binned to the cube grid when needed for display).
+    electron_img = None
+    if not args.no_electron_panel:
+        try:
+            electron_img = load_electron_binned(input_path, args.slice, shape)
+        except Exception as exc:  # noqa: BLE001 - panel is optional
+            print(f"WARNING: could not load electron image for panel: {exc}", flush=True)
+            electron_img = None
     title_lines = [
-        f"{input_path.stem} — BPFA reconstruction ({dict_source})",
+        f"{title_head} - BPFA reconstruction ({dict_source})",
         f"Iterations: {args.n_iter} | K: {args.K} | Step: {args.step} | Patch size: {args.patch_size} | "
         f"Device: {args.device}" + ("" if args.train_electron else f" | Spectral GP omega: {args.omega:g} channels"),
         f"Mask: {mask_desc} | Reconstruction time: {fmt_time(recon_time)}"
         + (f" | Dictionary training: {fmt_time(train_time)}" if args.train_electron else ""),
     ]
-    make_figure(orig_maps, sparse_maps, rec_maps, elem_meta, "\n".join(title_lines), fig_path, dpi=args.dpi)
+    make_figure(orig_maps, sparse_maps, rec_maps, elem_meta, "\n".join(title_lines), fig_path,
+                dpi=args.dpi, electron_image=electron_img)
 
     maps_out = {f"orig_{k}": v for k, v in orig_maps.items()}
     maps_out.update({f"rec_{k}": v for k, v in rec_maps.items()})
@@ -870,6 +1010,7 @@ def main(argv=None):
         "train_electron": bool(args.train_electron),
         "patch_size": args.patch_size, "K": args.K, "step": args.step,
         "n_iter": args.n_iter, "omega": args.omega, "device": args.device, "seed": args.seed,
+        "beam_voltage_kv": beam_kv_float,
         "dictionary_training_time_s": train_time,
         "reconstruction": recon_info,
         "total_time_s": time.perf_counter() - t_start,
