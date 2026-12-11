@@ -38,8 +38,8 @@ def _overlap_and_fold(
 
         patch = (
             image_columns[:, local_col]
-            .reshape(n3, patch_size, patch_size)
-            .transpose(2, 1, 0)
+            .reshape(patch_size, patch_size, n3)
+            .transpose(1, 0, 2)
         )
 
         rec_image[i : i + patch_size, j : j + patch_size, :] += patch
@@ -84,10 +84,12 @@ def inpainting_output(
 
     Notes
     -----
-    The vector layout follows the MATLAB ``permute([3,2,1])`` convention used
-    in ``VectorizePatch``: the patch is shaped as
-    ``(n3, patch_size, patch_size)`` before transposing back to
-    ``(patch_size, patch_size, n3)``.
+    The vector layout is the spatial-major, band-fastest order used by
+    ``vectorize_patch`` (entry ``s * n3 + b`` for spatial offset ``s`` and
+    band ``b``, matching ``cov_matrix``): the patch is reshaped to
+    ``(patch_size, patch_size, n3)`` in ``(col, row, band)`` order before
+    transposing back to ``(patch_size, patch_size, n3)`` in
+    ``(row, col, band)`` order.
 
     The overlap count is the same for every spectral channel, so it is stored
     as a 2-D ``(m, n)`` array and broadcast over the band axis.  This is

@@ -6,9 +6,9 @@ Open a HyperSpy .hspy SEM-EDS spectrum image and run BPFA reconstruction on the
 already-sparse EDS datacube.
 
 The EDS datacube is passed as a 3D array with shape (y, x, energy_channels).
-Because SEM-EDS spectra are typically sparse, the observation mask can be
-inferred automatically from non-zero/finite entries by passing mask=None to
-BPFA.
+With mask=None every finite entry is observed (zero counts included); pass
+an explicit mask to observe only a subset (e.g. the non-zero entries of an
+already-sparse datacube).
 """
 
 from __future__ import annotations
@@ -55,8 +55,8 @@ def _check_mask_budget(mask, n_channels, patch_size, step):
         raise ValueError(
             f"mask would create ~{est_entries:,} patch entries "
             f"(budget 100,000,000); lower the mask ratio, increase "
-            f"step, use mask=None (infer nonzero entries) for sparse "
-            f"EDS data, or subsample nonzero voxels (count mode)"
+            f"step, pass an explicit mask (e.g. finite & nonzero entries) "
+            f"for sparse EDS data, or subsample nonzero voxels (count mode)"
         )
 
 
@@ -109,9 +109,10 @@ def bpfa_reconstruct_sem_eds(
     cube:
         3D EDS datacube with shape (y, x, energy_channels).
     mask:
-        Optional observation mask. Use None for already-sparse data (mask
-        inferred from finite, non-zero entries), a 2D mask (y, x), or a 3D
-        mask (y, x, energy_channels).
+        Optional observation mask. Use None to observe every finite entry
+        (zero counts included), a 2D mask (y, x), or an explicit 3D mask
+        (y, x, energy_channels) — e.g. finite & non-zero entries for
+        already-sparse data.
     patch_size, n_iter, K, step, omega, rng, return_losses:
         Passed through to ``bpfa.bpfa``.
 
@@ -164,9 +165,10 @@ def load_electron_image(path: str | Path) -> np.ndarray:
 def _observed_stats(cube: np.ndarray, mask: np.ndarray | None) -> tuple[int, float]:
     """Count observed entries without allocating a full boolean cube.
 
-    For an inferred mask (``mask is None``) the whole ``(y, x, energy)`` cube
-    is scanned a few navigation rows at a time, so peak extra memory is a
-    single row block rather than a second copy of the datacube.
+    For ``mask is None`` (every finite entry observed) the whole
+    ``(y, x, energy)`` cube is scanned a few navigation rows at a time, so
+    peak extra memory is a single row block rather than a second copy of
+    the datacube.
     """
     if mask is not None:
         m = np.asarray(mask, dtype=bool)
@@ -191,7 +193,7 @@ def _observed_stats(cube: np.ndarray, mask: np.ndarray | None) -> tuple[int, flo
         # keeps the temporary under ~50 MB instead of ~800 MB.
         for start in range(0, cube.shape[0], 64):
             block = cube[start : start + 64]
-            count += int(np.count_nonzero(np.isfinite(block) & (block != 0)))
+            count += int(np.count_nonzero(np.isfinite(block)))
 
     total = int(np.prod(cube.shape))
     return count, (count / total if total else 0.0)
@@ -267,10 +269,9 @@ def _reconstruct_single_band_active(
     """Reconstruct one EDS channel with a fixed spatial dictionary.
 
     Only patches containing at least one observed voxel in this channel are
-    passed to the Gibbs sampler (all other patches would be prior draws and
-    reconstruct to zero under the sparse usage prior).  This makes the
-    per-channel fixed-dictionary reconstruction tractable for a 1024-channel
-    cube: most channels touch only a few hundred patches.
+    passed to the Gibbs sampler.  With ``provided_mask=None`` every finite
+    voxel is observed (zero counts included), so all patches are active;
+    pass an explicit mask to restrict the observed set.
 
     Returns ``(band_reconstruction, losses)``.
     """
@@ -278,11 +279,7 @@ def _reconstruct_single_band_active(
     n1, n2 = band_data.shape
     ps = int(patch_size)
     if provided_mask is None:
-        ys, xs = np.nonzero(band_data)
-        if ys.size:
-            vals = band_data[ys, xs]
-            keep = np.isfinite(vals) & (vals != 0)
-            ys, xs = ys[keep], xs[keep]
+        ys, xs = np.nonzero(np.isfinite(band_data))
     else:
         ys, xs = np.nonzero(np.asarray(provided_mask, dtype=bool))
     if ys.size == 0:
@@ -298,7 +295,7 @@ def _reconstruct_single_band_active(
     xx = Ox[:, None] + dj[None, :]
     gathered = band_data[yy, xx]
     if provided_mask is None:
-        obs = np.isfinite(gathered) & (gathered != 0)
+        obs = np.isfinite(gathered)
     else:
         obs = np.asarray(provided_mask, dtype=bool)[yy, xx]
 
@@ -356,8 +353,9 @@ def process_sem_eds_hspy(
         Where to save the reconstructed .hspy file. Defaults to
         ``<input>_bpfa.hspy`` next to the input.
     mask:
-        Observation mask passed to BPFA. ``None`` infers observed entries from
-        finite, non-zero values in the sparse datacube.
+        Observation mask passed to BPFA. ``None`` observes every finite
+        entry (zero counts included); pass an explicit mask to observe a
+        subset (e.g. finite, non-zero values of a sparse datacube).
     seed:
         Random seed used for BPFA's NumPy Generator.
     electron_image_path:
@@ -595,7 +593,7 @@ def process_sem_eds_hspy(
     out_signal.metadata.set_item("BPFA.omega", float(omega))
     out_signal.metadata.set_item("BPFA.seed", seed)
     out_signal.metadata.set_item(
-        "BPFA.mask", "inferred_nonzero_finite" if mask is None else "provided"
+        "BPFA.mask", "all_finite" if mask is None else "provided"
     )
     if dictionary_source is not None:
         out_signal.metadata.set_item("BPFA.dictionary_source", dictionary_source)

@@ -31,9 +31,14 @@ def vectorize_patch(
 
     For each spatial location ``(i, j)`` on the patch grid, a
     ``patch_size × patch_size × n_band`` sub-cube is extracted from ``XX``
-    and vectorised in ``(band, col, row)`` order (matching the MATLAB
-    ``permute([3,2,1])`` convention).  The corresponding binary observation
-    mask is treated the same way.
+    and vectorised in ``(col, row, band)`` order: the entry for spatial
+    offset ``s = dj * patch_size + di`` (``di`` row offset, ``dj`` column
+    offset) and band ``b`` sits at index ``s * n_band + b``.  This
+    spatial-major, band-fastest layout matches the block-diagonal GP
+    covariance built by :func:`bpfa_fast.cov_matrix.cov_matrix` (one
+    contiguous band block per spatial position, as in the MATLAB
+    ``permute([3,2,1])`` + column-major flatten).  The corresponding
+    binary observation mask is treated the same way.
 
     Parameters
     ----------
@@ -43,10 +48,10 @@ def vectorize_patch(
     mask:
         Boolean observation mask.  Either shape ``(n1, n2)`` (same spatial
         mask for all bands) or shape ``(n1, n2, n3)`` (per-band 3D mask).
-        ``True`` → entry observed.  If ``None``, the observation mask is
-        inferred from ``XX`` as finite, non-zero entries
-        (``np.isfinite(XX) & (XX != 0)``), suitable for data that is already
-        sparsely sampled.
+        ``True`` → entry observed.  If ``None``, every finite entry is
+        observed (``np.isfinite(XX)``) — zero entries count as measured.
+        To observe only (e.g.) non-zero entries of already-sparse data,
+        pass that mask explicitly.
     patch_size:
         Spatial side length of each square patch.
     step:
@@ -115,7 +120,7 @@ def vectorize_patch(
         # implementation for small problems and equivalence tests).
         # ------------------------------------------------------------------
         if mask is None:
-            mask3 = np.isfinite(XX) & (XX != 0)
+            mask3 = np.isfinite(XX)
         elif mask.ndim == 2:
             mask3 = np.broadcast_to(mask[:, :, np.newaxis], (n1, n2, n3))
         else:
@@ -131,10 +136,10 @@ def vectorize_patch(
                 patch = XX[i : i + patch_size, j : j + patch_size, :]
                 pmask = mask3[i : i + patch_size, j : j + patch_size, :]
 
-                # MATLAB permute([3,2,1]) → axes (band, spatial-col, spatial-row)
-                # then flatten in C order to get a column vector
-                X[:, col] = patch.transpose(2, 1, 0).ravel()
-                Index[:, col] = pmask.transpose(2, 1, 0).ravel()
+                # Axes (spatial-col, spatial-row, band): band varies fastest,
+                # matching cov_matrix's per-spatial-position band blocks.
+                X[:, col] = patch.transpose(1, 0, 2).ravel()
+                Index[:, col] = pmask.transpose(1, 0, 2).ravel()
                 col += 1
 
         return X, sp.csc_matrix(Index), i_range, j_range
@@ -154,18 +159,18 @@ def vectorize_patch(
             patch = XX[i : i + patch_size, j : j + patch_size, :]
 
             if mask is None:
-                pmask = np.isfinite(patch) & (patch != 0)
+                pmask = np.isfinite(patch)
             elif mask.ndim == 2:
                 pm = mask[i : i + patch_size, j : j + patch_size]
                 pmask = np.broadcast_to(pm[:, :, np.newaxis], patch.shape)
             else:
                 pmask = mask[i : i + patch_size, j : j + patch_size, :]
 
-            # Flat index in (band, col, row) order.
-            pidx = np.flatnonzero(pmask.transpose(2, 1, 0).reshape(-1))
+            # Flat index in (col, row, band) order.
+            pidx = np.flatnonzero(pmask.transpose(1, 0, 2).reshape(-1))
             if pidx.size:
-                band, cc, rr = np.unravel_index(
-                    pidx, (n3, patch_size, patch_size)
+                cc, rr, band = np.unravel_index(
+                    pidx, (patch_size, patch_size, n3)
                 )
                 rows.append(pidx)
                 cols.append(np.full(pidx.size, col, dtype=np.int64))

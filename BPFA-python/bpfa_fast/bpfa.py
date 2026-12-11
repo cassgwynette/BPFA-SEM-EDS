@@ -36,6 +36,8 @@ def bpfa(
     K: int = 128,
     step: int = 1,
     omega: float = 1.0,
+    wavelengths: np.ndarray | None = None,
+    use_gp: bool = False,
     rng: np.random.Generator | None = None,
     return_losses: bool = False,
     low_memory: bool = True,
@@ -46,13 +48,22 @@ def bpfa(
     blas_threads: int | None = 1,
     verbose: bool = False,
     device: str = "cpu",
+    collect_from: int | None = None,
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Beta Process Factor Analysis reconstruction (fast implementation).
 
     Parameters mirror :func:`bpfa.bpfa`.  The additional ``dtype`` and
     ``blas_threads`` arguments control the sampler's working precision and the
     BLAS thread limit; ``device="gpu"`` selects the Intel XPU sampler
-    (sparse, float32 only).  See :func:`bpfa_fast.bpfa_gp`.
+    (sparse, float32 only); ``collect_from`` (1-based iteration) selects a
+    posterior-mean reconstruction averaged over Gibbs samples from that
+    iteration on, instead of the final single sample.  See
+    :func:`bpfa_fast.bpfa_gp`.  ``use_gp=False`` (the default) selects the
+    non-GP BPFA variant (Xing et al. eq. 5: atoms i.i.d. ``N(0, P^{-1} I)``;
+    ``omega`` is then ignored).  ``wavelengths`` optionally gives the band
+    coordinates for the GP kernel (eq. 11 uses ``|lambda_j - lambda_j'|``;
+    ``omega`` is in the same units); by default unit-spaced band indices
+    ``1..n_band`` are used.
     """
     Y = np.asarray(Y)
     if Y.ndim not in (2, 3):
@@ -74,6 +85,13 @@ def bpfa(
         if mask.ndim == 3 and mask.shape != (n1, n2, n_band):
             raise ValueError(
                 f"3D mask must have shape {(n1, n2, n_band)}, got {mask.shape}."
+            )
+    if wavelengths is not None:
+        wavelengths = np.asarray(wavelengths, dtype=float)
+        if wavelengths.shape != (n_band,) or not np.all(np.isfinite(wavelengths)):
+            raise ValueError(
+                f"wavelengths must be finite with shape ({n_band},), "
+                f"got shape {wavelengths.shape}."
             )
 
     # Preserve the output dtype convention of the reference implementation.
@@ -104,9 +122,15 @@ def bpfa(
 
     del Y
 
-    band_indices = np.arange(1, n_band + 1, dtype=float)
-    miss_index = np.zeros(n_band * patch_size ** 2, dtype=bool)
-    R, _Ron, _Rn = cov_matrix(band_indices, omega, patch_size, miss_index)
+    if use_gp:
+        band_indices = (
+            wavelengths if wavelengths is not None
+            else np.arange(1, n_band + 1, dtype=float)
+        )
+        miss_index = np.zeros(n_band * patch_size ** 2, dtype=bool)
+        R, _Ron, _Rn = cov_matrix(band_indices, omega, patch_size, miss_index)
+    else:
+        R = None  # non-GP BPFA: identity prior handled inside the sampler
 
     if verbose:
         print("Running BPFA Gibbs sampler ...")
@@ -123,7 +147,7 @@ def bpfa(
             )
         if fixed_A.shape[1] != K:
             K = fixed_A.shape[1]
-    A, S, Z, tao, losses = bpfa_gp(
+    gp_result = bpfa_gp(
         X,
         Index,
         R,
@@ -137,13 +161,25 @@ def bpfa(
         verbose=verbose,
         fixed_A=fixed_A,
         device=device,
+        collect_from=collect_from,
+        use_gp=use_gp,
     )
+    if collect_from is None:
+        A, S, Z, tao, losses = gp_result
+        patch_mean = None
+    else:
+        A, S, Z, tao, losses, patch_mean = gp_result
 
     if verbose:
         print("Reconstructing image ...")
     del X, Index
 
-    if use_sparse:
+    if patch_mean is not None:
+        Xhat = inpainting_output(patch_mean, patch_size, n1, n2, Itab, Jtab)
+        del patch_mean
+        if Xhat.dtype != out_dtype:
+            Xhat = Xhat.astype(out_dtype)
+    elif use_sparse:
         Xhat = inpainting_output_from_patches(
             A,
             S,

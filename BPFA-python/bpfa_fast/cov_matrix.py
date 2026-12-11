@@ -25,7 +25,9 @@ def cov_matrix(
 
     The kernel is tiled to cover all ``patch_size**2`` spatial positions of a
     patch, giving a block-diagonal structure where every block shares the same
-    ``(nband, nband)`` kernel matrix.
+    ``(nband, nband)`` kernel matrix.  Indices follow the spatial-major,
+    band-fastest layout of ``vectorize_patch``: entry ``s * nband + b`` for
+    spatial position ``s`` and band ``b``.
 
     Parameters
     ----------

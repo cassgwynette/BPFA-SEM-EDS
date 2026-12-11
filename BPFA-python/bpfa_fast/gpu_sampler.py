@@ -82,6 +82,8 @@ def bpfa_gp_gpu(
     seed: int | None = None,
     verbose: bool = False,
     fixed_A: np.ndarray | None = None,
+    collect_from: int | None = None,
+    use_gp: bool = False,
 ):
     """Sparse BPFA Gibbs sampler on an Intel XPU device.
 
@@ -89,10 +91,14 @@ def bpfa_gp_gpu(
     ``seed`` (or a seed drawn from ``rng``) drives both the Torch device RNG
     and the NumPy hyper-parameter RNG.  float32 only.  If ``fixed_A`` of shape
     ``(P, K)`` is given, the dictionary is held fixed and only the codes
-    (``Z``, ``S``) and hyper-parameters are sampled.
+    (``Z``, ``S``) and hyper-parameters are sampled.  ``use_gp=False``
+    (the default) selects the non-GP BPFA prior ``d_k ~ N(0, P^{-1} I)``
+    (Xing et al. eq. 5): ``R`` is ignored (may be ``None``) and ``tao``
+    stays 1.
 
     Returns ``(A, S, Z, tao, losses)`` as NumPy arrays in the original
-    ``(P, K)`` / ``(N, K)`` layout.
+    ``(P, K)`` / ``(N, K)`` layout, plus a posterior-mean patch matrix
+    ``patch_mean`` iff ``collect_from`` (1-based) is given.
     """
     try:
         import torch
@@ -117,6 +123,10 @@ def bpfa_gp_gpu(
     gen.manual_seed(seed)
     sync = torch.xpu.synchronize
 
+    if collect_from is not None and not (1 <= int(collect_from) <= int(n_iter)):
+        raise ValueError(
+            f"collect_from must be in [1, n_iter={n_iter}], got {collect_from}."
+        )
     rows_np, cols_np, xvals_np, P, N = _support(X, Index, np.float32)
     n_obs = int(rows_np.size)
     n_blocks = patch_size**2
@@ -125,7 +135,13 @@ def bpfa_gp_gpu(
     rows = torch.from_numpy(rows_np).to(dev)
     cols = torch.from_numpy(cols_np).to(dev)
     xvals = torch.from_numpy(xvals_np).to(dev)
-    RR = torch.from_numpy(_rr_blocks(R, patch_size, np.float32)).to(dev)
+    if use_gp:
+        RR = torch.from_numpy(_rr_blocks(R, patch_size, np.float32)).to(dev)
+    else:
+        # Non-GP BPFA (eq. 5): identity prior covariance; R ignored.
+        RR = torch.eye(nband, device=dev, dtype=dtype).unsqueeze(0).repeat(
+            n_blocks, 1, 1
+        ).contiguous()
     PRR = RR * np.float32(P)
     eye = torch.eye(nband, device=dev, dtype=dtype)
 
@@ -147,6 +163,12 @@ def bpfa_gp_gpu(
     a0, b0 = 1.0, N / 4.0
     c0 = d0 = e0 = f0 = a1 = b1 = 1e-5
     losses = []
+    patch_mean_t = (
+        torch.zeros((P, N), device=dev, dtype=dtype)
+        if collect_from is not None
+        else None
+    )
+    n_collected = 0
 
     def scatter(vals, idx, length):
         out = torch.zeros(length, device=dev, dtype=dtype)
@@ -245,16 +267,25 @@ def bpfa_gp_gpu(
             np_rng.gamma(e0 + 0.5 * K * N, 1.0 / (f0 + 0.5 * float(torch.sum(s_flat * s_flat).cpu())))
         )
 
-        A_blocks = A_t.view(K, n_blocks, nband)
-        tmp = torch.einsum("bij,kbj->kbi", RR, A_blocks)
-        quad = torch.einsum("kbi,kbi->k", A_blocks, tmp).cpu().numpy()
-        ai1 = a1 + P / 2.0
-        bi1 = b1 + 0.5 * quad * P
-        tao_np = np_rng.gamma(shape=ai1, scale=1.0 / bi1)
-        tao_t = torch.from_numpy(np.ascontiguousarray(tao_np, dtype=np.float32)).to(dev)
+        if use_gp:
+            A_blocks = A_t.view(K, n_blocks, nband)
+            tmp = torch.einsum("bij,kbj->kbi", RR, A_blocks)
+            quad = torch.einsum("kbi,kbi->k", A_blocks, tmp).cpu().numpy()
+            # Shared tao (single GP precision 1/zeta1, Xing et al. §3):
+            # Gamma(a1 + PK/2, b1 + (P/2) * sum_k A_k^T R^{-1} A_k), broadcast
+            # to all atoms (tao stays a (K,) array for API compatibility).
+            ai1 = a1 + 0.5 * P * K
+            bi1 = b1 + 0.5 * float(np.sum(quad, dtype=np.float64)) * P
+            tao_np = np.full(K, np_rng.gamma(shape=ai1, scale=1.0 / bi1))
+            tao_t = torch.from_numpy(np.ascontiguousarray(tao_np, dtype=np.float32)).to(dev)
+        else:
+            tao_np = np.ones(K)  # non-GP: tao fixed at 1 (eq. 5 prior)
 
         mse = residual_sq / max(n_obs, 1)
         losses.append(mse)
+        if patch_mean_t is not None and it >= collect_from:
+            patch_mean_t += A_t.T @ (Z_t.to(dtype) * S_t)
+            n_collected += 1
         if verbose:
             sync()
             print(f"iter: {it:4d}    time: {time.perf_counter() - t0:7.3f}s    mse: {mse:.6g}", flush=True)
@@ -263,4 +294,8 @@ def bpfa_gp_gpu(
     A = A_t.T.contiguous().cpu().numpy()
     S = S_t.T.contiguous().cpu().numpy()
     Z = Z_t.T.contiguous().cpu().numpy()
+    if patch_mean_t is not None:
+        patch_mean = (patch_mean_t / max(n_collected, 1)).contiguous().cpu().numpy()
+        del patch_mean_t
+        return A, S, Z, tao_np, np.asarray(losses, dtype=float), patch_mean
     return A, S, Z, tao_np, np.asarray(losses, dtype=float)

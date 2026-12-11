@@ -97,10 +97,17 @@ def _support_arrays(
 # Sparse-support sampler
 # ---------------------------------------------------------------------------
 
+def _validate_collect_from(collect_from: int | None, n_iter: int) -> None:
+    if collect_from is not None and not (1 <= int(collect_from) <= int(n_iter)):
+        raise ValueError(
+            f"collect_from must be in [1, n_iter={n_iter}], got {collect_from}."
+        )
+
+
 def _bpfa_gp_sparse(
     X: np.ndarray | sp.spmatrix,
     Index: sp.spmatrix,
-    R: np.ndarray,
+    R: np.ndarray | None,
     K: int,
     patch_size: int,
     n_iter: int,
@@ -108,12 +115,19 @@ def _bpfa_gp_sparse(
     dtype: np.dtype,
     verbose: bool,
     fixed_A: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    collect_from: int | None = None,
+    use_gp: bool = False,
+) -> tuple:
     """Memory-efficient Gibbs sampler operating only on observed entries."""
     typ = dtype.type
+    _validate_collect_from(collect_from, n_iter)
     Index, rows, cols, xvals = _support_arrays(Index, X, dtype)
     P, N = Index.shape
     n_obs = int(Index.nnz)
+    patch_mean_accum = (
+        np.zeros((P, N), dtype=dtype) if collect_from is not None else None
+    )
+    n_collected = 0
 
     # -----------------------------------------------------------------
     # Hyper-parameters (identical to the reference implementation)
@@ -144,7 +158,20 @@ def _bpfa_gp_sparse(
     tao = np.ones(K, dtype=dtype)
 
     # R^{-1} is required once by the model; it is *not* recomputed per atom.
-    RR = block_inv(np.asarray(R, dtype=dtype), patch_size)
+    n_blocks = patch_size ** 2
+    nband = P // n_blocks
+    if use_gp:
+        RR = block_inv(np.asarray(R, dtype=dtype), patch_size)
+        # Stacked per-spatial-position band blocks of R^{-1}, for the shared
+        # GP-precision (tao) quadratic form sum_k A_k^T R^{-1} A_k.
+        RR_blocks = np.stack([
+            RR[s * nband:(s + 1) * nband, s * nband:(s + 1) * nband]
+            for s in range(n_blocks)
+        ])
+    else:
+        # Non-GP BPFA (Xing et al. eq. 5): d_k ~ N(0, P^{-1} I); R ignored.
+        RR = np.eye(P, dtype=dtype)
+        RR_blocks = None
     PRR = typ(P) * RR
     diag_idx = np.diag_indices(P)
     # exp() overflows above ~88 in float32 and ~709 in float64.
@@ -285,19 +312,30 @@ def _bpfa_gp_sparse(
         alpha = typ(rng.gamma(shape=ei, scale=1.0 / fi))
 
         # -----------------------------------------------------------------
-        # Update tao_j  (dictionary precision per atom)
+        # Update shared tao  (single GP precision 1/zeta1, Xing et al. §3):
+        # Gamma(a1 + PK/2, b1 + (P/2) * sum_k A_k^T R^{-1} A_k), broadcast
+        # to all atoms (tao stays a (K,) array for API compatibility).
+        # Skipped for non-GP BPFA, where tao = 1 (eq. 5 prior).
         # -----------------------------------------------------------------
-        ai1 = a1 + P / 2.0
-        for j in range(K):
-            bi1 = b1 + 0.5 * float(A[:, j] @ RR @ A[:, j]) * P
-            tao[j] = rng.gamma(shape=ai1, scale=1.0 / bi1)
+        if use_gp:
+            A_blocks = A.reshape(n_blocks, nband, K)
+            quad_sum = float(np.sum(A_blocks * np.matmul(RR_blocks, A_blocks)))
+            ai1 = a1 + 0.5 * P * K
+            bi1 = b1 + 0.5 * quad_sum * P
+            tao.fill(rng.gamma(shape=ai1, scale=1.0 / bi1))
 
         mse = residual_sq / max(n_obs, 1.0)
         losses.append(mse)
+        if patch_mean_accum is not None and it >= collect_from:
+            patch_mean_accum += A @ (Z * S).T
+            n_collected += 1
         if verbose:
             elapsed = time.perf_counter() - t0
             print(f"iter: {it:4d}    time: {elapsed:.3f}s    mse: {mse:.6g}")
 
+    if patch_mean_accum is not None:
+        patch_mean = patch_mean_accum / max(n_collected, 1)
+        return A, S, Z, tao, np.asarray(losses, dtype=float), patch_mean
     return A, S, Z, tao, np.asarray(losses, dtype=float)
 
 
@@ -308,7 +346,7 @@ def _bpfa_gp_sparse(
 def _bpfa_gp_dense(
     X: np.ndarray,
     Index: sp.spmatrix | np.ndarray,
-    R: np.ndarray,
+    R: np.ndarray | None,
     K: int,
     patch_size: int,
     n_iter: int,
@@ -316,10 +354,17 @@ def _bpfa_gp_dense(
     dtype: np.dtype,
     verbose: bool,
     fixed_A: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    collect_from: int | None = None,
+    use_gp: bool = False,
+) -> tuple:
     """Dense Gibbs sampler with Cholesky solves and optional float32."""
+    _validate_collect_from(collect_from, n_iter)
     typ = dtype.type
     P, N = X.shape
+    patch_mean_accum = (
+        np.zeros((P, N), dtype=dtype) if collect_from is not None else None
+    )
+    n_collected = 0
 
     a0 = 1.0
     b0 = N / 4.0
@@ -343,7 +388,20 @@ def _bpfa_gp_dense(
     phi = typ(1.0)
     tao = np.ones(K, dtype=dtype)
 
-    RR = block_inv(np.asarray(R, dtype=dtype), patch_size)
+    n_blocks = patch_size ** 2
+    nband = P // n_blocks
+    if use_gp:
+        RR = block_inv(np.asarray(R, dtype=dtype), patch_size)
+        # Stacked per-spatial-position band blocks of R^{-1}, for the shared
+        # GP-precision (tao) quadratic form sum_k A_k^T R^{-1} A_k.
+        RR_blocks = np.stack([
+            RR[s * nband:(s + 1) * nband, s * nband:(s + 1) * nband]
+            for s in range(n_blocks)
+        ])
+    else:
+        # Non-GP BPFA (Xing et al. eq. 5): d_k ~ N(0, P^{-1} I); R ignored.
+        RR = np.eye(P, dtype=dtype)
+        RR_blocks = None
     PRR = typ(P) * RR
     diag_idx = np.diag_indices(P)
     log_clip = 80.0 if dtype.itemsize <= 4 else 700.0
@@ -479,17 +537,29 @@ def _bpfa_gp_dense(
         fi = f0 + 0.5 * float(np.dot(S.ravel(), S.ravel()))
         alpha = typ(rng.gamma(shape=ei, scale=1.0 / fi))
 
-        ai1 = a1 + P / 2.0
-        for j in range(K):
-            bi1 = b1 + 0.5 * float(A[:, j] @ RR @ A[:, j]) * P
-            tao[j] = rng.gamma(shape=ai1, scale=1.0 / bi1)
+        # Shared tao (single GP precision 1/zeta1, Xing et al. §3):
+        # Gamma(a1 + PK/2, b1 + (P/2) * sum_k A_k^T R^{-1} A_k), broadcast
+        # to all atoms (tao stays a (K,) array for API compatibility).
+        # Skipped for non-GP BPFA, where tao = 1 (eq. 5 prior).
+        if use_gp:
+            A_blocks = A.reshape(n_blocks, nband, K)
+            quad_sum = float(np.sum(A_blocks * np.matmul(RR_blocks, A_blocks)))
+            ai1 = a1 + 0.5 * P * K
+            bi1 = b1 + 0.5 * quad_sum * P
+            tao.fill(rng.gamma(shape=ai1, scale=1.0 / bi1))
 
         mse = residual_sq / max(n_obs, 1.0)
         losses.append(mse)
+        if patch_mean_accum is not None and it >= collect_from:
+            patch_mean_accum += A @ (Z * S).T
+            n_collected += 1
         if verbose:
             elapsed = time.perf_counter() - t0
             print(f"iter: {it:4d}    time: {elapsed:.3f}s    mse: {mse:.6g}")
 
+    if patch_mean_accum is not None:
+        patch_mean = patch_mean_accum / max(n_collected, 1)
+        return A, S, Z, tao, np.asarray(losses, dtype=float), patch_mean
     return A, S, Z, tao, np.asarray(losses, dtype=float)
 
 
@@ -500,7 +570,7 @@ def _bpfa_gp_dense(
 def bpfa_gp(
     X: np.ndarray | sp.spmatrix,
     Index: sp.spmatrix | np.ndarray,
-    R: np.ndarray,
+    R: np.ndarray | None,
     K: int,
     patch_size: int,
     n_iter: int,
@@ -512,8 +582,10 @@ def bpfa_gp(
     verbose: bool = False,
     fixed_A: np.ndarray | None = None,
     device: str = "cpu",
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Gibbs sampler for GP-BPFA (fast implementation).
+    collect_from: int | None = None,
+    use_gp: bool = False,
+) -> tuple:
+    """Gibbs sampler for BPFA (fast implementation).
 
     Parameters
     ----------
@@ -539,14 +611,30 @@ def bpfa_gp(
         :mod:`bpfa_fast.gpu_sampler` (sparse method, float32 only; requires
         PyTorch with XPU support). GPU trajectories are statistically
         equivalent to the CPU ones but not bitwise identical.
+    collect_from:
+        Optional 1-based iteration from which to average the patch-space
+        reconstruction ``A @ (Z*S).T`` over Gibbs samples (posterior-mean
+        estimate, as in Xing et al. 2012).  When given, a sixth return
+        value ``patch_mean`` (shape ``(P, N)``) is appended; the default
+        ``None`` preserves the legacy 5-tuple return.
+    use_gp:
+        If ``False`` (default), the non-GP BPFA of Xing et al. §2.3 is
+        used, with the i.i.d. prior ``d_k ~ N(0, P^{-1} I)`` (eq. 5):
+        ``R`` is ignored (may be ``None``) and ``tao`` stays 1.  If
+        ``True``, dictionary atoms have the Gaussian-process spectral
+        prior of §2.4 (``R`` is the GP covariance and the shared precision
+        ``tao`` is sampled).
 
     Returns
     -------
-    A, S, Z, tao, losses
-        Same as :func:`bpfa.bpfa_gp`.
+    A, S, Z, tao, losses[, patch_mean]
+        Same as :func:`bpfa.bpfa_gp`, plus ``patch_mean`` iff
+        ``collect_from`` is given.
     """
     if rng is None:
         rng = np.random.default_rng()
+    if use_gp and R is None:
+        raise ValueError("R (GP covariance) is required when use_gp=True.")
     dtype = np.dtype(dtype)
 
     if device not in ("cpu", "gpu"):
@@ -566,7 +654,7 @@ def bpfa_gp(
 
         return bpfa_gp_gpu(
             X, Index, R, K, patch_size, n_iter, rng=rng, verbose=verbose,
-            fixed_A=fixed_A,
+            fixed_A=fixed_A, collect_from=collect_from, use_gp=use_gp,
         )
 
     if method is None:
@@ -582,14 +670,14 @@ def bpfa_gp(
                 Index = sp.csc_matrix(np.asarray(Index, dtype=bool))
             return _bpfa_gp_sparse(
                 X, Index, R, K, patch_size, n_iter, rng, dtype, verbose,
-                fixed_A=fixed_A,
+                fixed_A=fixed_A, collect_from=collect_from, use_gp=use_gp,
             )
         if method == "dense":
             if sp.issparse(X):
                 X = np.asarray(X.todense())
             return _bpfa_gp_dense(
                 X, Index, R, K, patch_size, n_iter, rng, dtype, verbose,
-                fixed_A=fixed_A,
+                fixed_A=fixed_A, collect_from=collect_from, use_gp=use_gp,
             )
 
     raise ValueError(f"method must be 'dense' or 'sparse', got {method!r}.")

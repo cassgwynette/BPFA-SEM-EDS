@@ -1,8 +1,9 @@
 # bpfa_fast — an optimised BPFA Gibbs sampler
 
 Drop-in replacement for the Gibbs sampler in `../BPFA-dep/bpfa`, with three
-targeted optimisations. **Nothing in `BPFA-dep/` is modified**; the original
-implementation remains fully usable for comparison.
+targeted optimisations. (The patch-vector ordering bugfix — spatial-major,
+band-fastest, matching `cov_matrix` — was applied to both this package and
+the duplicated `BPFA-dep/bpfa` copies.)
 
 | file | purpose |
 | --- | --- |

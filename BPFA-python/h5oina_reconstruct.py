@@ -14,7 +14,7 @@ and one column per requested element.
 Options
 -------
 - Random mask: ``--mask-frac 0.3`` keeps 30% of the observed entries.
-  ``--mask-mode count`` (default) subsamples nonzero voxels;
+  ``--mask-mode count`` (default) subsamples voxels;
   ``--mask-mode spatial`` subsamples pixels (same 2D mask in every
   channel); ``--mask-mode spatial-independent`` subsamples pixels
   independently in every channel. Spatial joint reconstruction learns
@@ -173,16 +173,20 @@ def resolve_windows(h5file, slice_name, tokens, half_width_kev):
 
 
 # ---------------------------------------------------------------------------
-# Spectrum extraction (nonzero voxels in the selected channels only)
+# Spectrum extraction (all voxels in the selected channels, zeros included)
 # ---------------------------------------------------------------------------
 
 def extract_voxels(path, slice_name, subchannels, crop=None):
-    """Scan the Spectrum dataset once; return nonzero voxels in subchannels.
+    """Scan the Spectrum dataset once; return all voxels in subchannels.
+
+    Zero counts are included (they are measured values); callers that want
+    a sparse observed set must subsample/mask explicitly.
 
     Returns dict with y, x, sub (index into subchannels), val arrays, the
     (possibly cropped) navigation shape, and the full shape.
     """
     ys_l, xs_l, ss_l, vs_l = [], [], [], []
+    sub_idx = np.arange(len(subchannels), dtype=np.int32)
     with h5py.File(path, "r") as f:
         resolved, eds_grp = OIread._find_eds_group(f, slice_name=slice_name)
         hdr = eds_grp["Header"]
@@ -197,30 +201,28 @@ def extract_voxels(path, slice_name, subchannels, crop=None):
         for s in range(0, n_pix, block):
             e = min(s + block, n_pix)
             chunk = np.asarray(spec_ds[s:e][:, cols])
-            py, pc = np.nonzero(chunk)
-            if py.size == 0:
-                continue
-            vals = chunk[py, pc].astype(np.int32)
-            pix = py.astype(np.int64) + s
+            pix = np.arange(s, e)
             yy = pix // nx_full
             xx = pix % nx_full
             if crop is not None:
-                keep = (yy < crop[0]) & (xx < crop[1])
-                yy, xx, pc, vals = yy[keep], xx[keep], pc[keep], vals[keep]
-                if yy.size == 0:
-                    continue
-            ys_l.append(yy.astype(np.int32))
-            xs_l.append(xx.astype(np.int32))
-            ss_l.append(pc.astype(np.int32))
-            vs_l.append(vals)
-    y = np.concatenate(ys_l) if ys_l else np.empty(0, dtype=np.int32)
-    x = np.concatenate(xs_l) if xs_l else np.empty(0, dtype=np.int32)
-    sub = np.concatenate(ss_l) if ss_l else np.empty(0, dtype=np.int32)
-    val = np.concatenate(vs_l) if vs_l else np.empty(0, dtype=np.int32)
-    keep = val != 0
+                keep_pix = (yy < crop[0]) & (xx < crop[1])
+                yy, xx, chunk = yy[keep_pix], xx[keep_pix], chunk[keep_pix]
+            if yy.size == 0:
+                continue
+            ys_l.append(np.repeat(yy, len(subchannels)).astype(np.int32))
+            xs_l.append(np.repeat(xx, len(subchannels)).astype(np.int32))
+            ss_l.append(np.tile(sub_idx, yy.size))
+            vs_l.append(np.asarray(chunk).astype(np.int32).ravel())
+    if ys_l:
+        y = np.concatenate(ys_l)
+        x = np.concatenate(xs_l)
+        sub = np.concatenate(ss_l)
+        val = np.concatenate(vs_l)
+    else:
+        y = x = sub = val = np.empty(0, dtype=np.int32)
     shape = (crop[0], crop[1]) if crop else (ny_full, nx_full)
     return {
-        "y": y[keep], "x": x[keep], "sub": sub[keep], "val": val[keep],
+        "y": y, "x": x, "sub": sub, "val": val,
         "shape": shape, "full_shape": (ny_full, nx_full),
     }
 
@@ -447,7 +449,7 @@ def _patch_support_for_patches(vox_keys, vox_vals, shape, n_sub, mask, Oy, Ox, p
                 pos_clip = np.minimum(pos, vox_keys.size - 1)
                 found = vox_keys[pos_clip] == entry_keys
                 vals[found] = vox_vals[pos_clip[found]]
-            rows_l.append((subs.astype(np.int64) * P_s + s_idx).astype(np.int32))
+            rows_l.append((s_idx * n_sub + subs.astype(np.int64)).astype(np.int32))
             cols_l.append(patch_local.astype(np.int32))
             vals_l.append(vals)
     shape_x = (P_s * n_sub, int(Oy.size))
@@ -465,7 +467,8 @@ def _patch_support_for_patches(vox_keys, vox_vals, shape, n_sub, mask, Oy, Ox, p
 def reconstruct_joint_spatial_patchgrouped(vox, shape, subchannels, elem_subindices,
                                            mask, *, patch_size, n_iter, K, step,
                                            omega, device, seed,
-                                           dict_max_patches, patch_batch):
+                                           dict_max_patches, patch_batch,
+                                           use_gp=False, collect_from=None):
     """Joint spatial-mask reconstruction via patch-subset dictionary learning.
 
     Phase 1 learns the full-channel dictionary on a uniform subset of at
@@ -493,8 +496,10 @@ def reconstruct_joint_spatial_patchgrouped(vox, shape, subchannels, elem_subindi
     del col_idx
     mask = np.asarray(mask)
     vox_keys, vox_vals = _sorted_voxel_lookup(vox, shape, n_sub)
+    # Actual channel positions: gaps between element windows keep their
+    # spacing in the GP kernel (omega in channel units).
     R, _ron, _rn = cov_matrix(
-        np.arange(1, n_sub + 1, dtype=float), float(omega), ps,
+        np.asarray(subchannels, dtype=float), float(omega), ps,
         np.zeros(P_s * n_sub, dtype=bool),
     )
 
@@ -523,6 +528,7 @@ def reconstruct_joint_spatial_patchgrouped(vox, shape, subchannels, elem_subindi
     A, _S, _Z, _tao, dict_losses = bpfa_fast.bpfa_gp(
         Xsub, Isub, R, K, ps, n_iter, rng=np.random.default_rng(seed),
         method="sparse", device=device, verbose=True, fixed_A=None,
+        use_gp=use_gp,
     )
     t_dict = time.perf_counter() - t0
     del Xsub, Isub, _S, _Z
@@ -545,17 +551,29 @@ def reconstruct_joint_spatial_patchgrouped(vox, shape, subchannels, elem_subindi
             vox_keys, vox_vals, shape, n_sub, mask, Oy_b, Ox_b, ps)
         if Ib.nnz == 0:
             continue
-        _A, Sb, Zb, _t, losses_b = bpfa_fast.bpfa_gp(
+        gp_result = bpfa_fast.bpfa_gp(
             Xb, Ib, R, int(A.shape[1]), ps, n_iter,
             rng=np.random.default_rng(seed + 999983 + n_batches),
             method="sparse", device=device, verbose=False, fixed_A=A,
+            use_gp=use_gp, collect_from=collect_from,
         )
-        ZS_T = np.ascontiguousarray((np.asarray(Sb) * np.asarray(Zb)).T)
+        if collect_from is None:
+            _A, Sb, Zb, _t, losses_b = gp_result
+            patch_mean_b = None
+        else:
+            _A, Sb, Zb, _t, losses_b, patch_mean_b = gp_result
+        ZS_T = (
+            np.ascontiguousarray((np.asarray(Sb) * np.asarray(Zb)).T)
+            if patch_mean_b is None else None
+        )
         w_num += float(losses_b[-1]) * int(Ib.nnz)
         w_den += int(Ib.nnz)
         for name, subs in elem_subindices.items():
             for c in subs:
-                patch_rec = A[c * P_s:(c + 1) * P_s] @ ZS_T
+                patch_rec = (
+                    patch_mean_b[c::n_sub] if patch_mean_b is not None
+                    else A[c::n_sub] @ ZS_T
+                )  # rows s*n_sub + c
                 for s, (di, dj) in enumerate(offsets):
                     acc[name] += np.bincount(
                         (Oy_b + di) * nx + (Ox_b + dj),
@@ -589,7 +607,7 @@ def reconstruct_joint_spatial_patchgrouped(vox, shape, subchannels, elem_subindi
 
 def reconstruct_joint(vox, shape, subchannels, elem_subindices, *,
                       patch_size, n_iter, K, step, omega, device, seed,
-                      support):
+                      support, use_gp=False, collect_from=None):
     """support: (ys, xs, sub_idx, vals) observed entries to fit."""
     ny, nx = shape
     ps = patch_size
@@ -621,7 +639,7 @@ def reconstruct_joint(vox, shape, subchannels, elem_subindices, *,
             if not np.any(valid):
                 continue
             s_idx = dj * ps + di
-            rows_l.append((ss[valid].astype(np.int64) * P_s + s_idx).astype(np.int32))
+            rows_l.append((s_idx * n_sub + ss[valid].astype(np.int64)).astype(np.int32))
             cols_l.append((oj[valid] * Ni + oi[valid]).astype(np.int32))
             vals_l.append(vs[valid].astype(np.float32))
     if not rows_l:
@@ -642,20 +660,31 @@ def reconstruct_joint(vox, shape, subchannels, elem_subindices, *,
     del rows, cols, vals, rows_l, cols_l, vals_l
     print(f"Joint patch matrix: P={P} N={N} nnz={X.nnz} omega={omega:g}", flush=True)
 
+    # Actual channel positions: gaps between element windows keep their
+    # spacing in the GP kernel (omega in channel units).
     R, _ron, _rn = cov_matrix(
-        np.arange(1, n_sub + 1, dtype=float), float(omega), ps, np.zeros(P, dtype=bool)
+        np.asarray(subchannels, dtype=float), float(omega), ps, np.zeros(P, dtype=bool)
     )
     t0 = time.perf_counter()
-    A, S, Z, _tao, losses = bpfa_fast.bpfa_gp(
+    gp_result = bpfa_fast.bpfa_gp(
         X, Index, R, K, ps, n_iter, rng=np.random.default_rng(seed),
         method="sparse", device=device, verbose=True, fixed_A=None,
+        use_gp=use_gp, collect_from=collect_from,
     )
+    if collect_from is None:
+        A, S, Z, _tao, losses = gp_result
+        patch_mean = None
+    else:
+        A, S, Z, _tao, losses, patch_mean = gp_result
     t_sampler = time.perf_counter() - t0
     del X, Index, R
 
     # Fold only the selected window channels into element maps.
     t0 = time.perf_counter()
-    ZS_T = np.ascontiguousarray((np.asarray(S) * np.asarray(Z)).T)
+    ZS_T = (
+        np.ascontiguousarray((np.asarray(S) * np.asarray(Z)).T)
+        if patch_mean is None else None
+    )
     del S, Z
     col_idx = np.arange(N, dtype=np.int64)
     Oy = origins_y[col_idx % Ni]
@@ -669,7 +698,10 @@ def reconstruct_joint(vox, shape, subchannels, elem_subindices, *,
     for name, subs in elem_subindices.items():
         acc = np.zeros(ny * nx, dtype=np.float64)
         for c in subs:
-            patch_rec = np.asarray(A)[c * P_s:(c + 1) * P_s] @ ZS_T
+            patch_rec = (
+                patch_mean[c::n_sub] if patch_mean is not None
+                else np.asarray(A)[c::n_sub] @ ZS_T
+            )  # rows s*n_sub + c
             for s, (di, dj) in enumerate(offsets):
                 acc += np.bincount(
                     (Oy + di) * nx + (Ox + dj),
@@ -700,13 +732,50 @@ def _robust_vmax(data, q):
     return hi if hi > 0 else 1.0
 
 
+# Monochromatic per-element colour ramps: black (0) -> a single hue (1),
+# so pixel brightness encodes value within one hue per element.
+ELEMENT_HUES = {
+    "C": (0.15, 0.35, 1.00),    # blue
+    "O": (1.00, 0.12, 0.08),    # red
+    "Na": (0.62, 0.25, 1.00),   # violet
+    "Mg": (0.10, 0.85, 0.30),   # green
+    "Al": (1.00, 0.55, 0.08),   # orange
+    "Si": (0.05, 0.80, 0.90),   # cyan
+    "P": (0.55, 0.95, 0.20),    # lime
+    "K": (1.00, 0.85, 0.10),    # yellow
+    "Ca": (1.00, 0.30, 0.70),   # magenta-pink
+    "Ti": (0.40, 0.90, 0.60),   # teal-green
+    "Mn": (0.85, 0.45, 0.15),   # brown-orange
+    "Fe": (1.00, 0.45, 0.85),   # pink
+    "Zr": (0.70, 0.70, 1.00),   # periwinkle
+}
+
+_element_cmap_cache = {}
+
+
+def element_colormap(element):
+    """Custom single-hue colormap (black -> element hue) for one element."""
+    el = str(element).split()[0].capitalize()
+    if el not in _element_cmap_cache:
+        if el in ELEMENT_HUES:
+            rgb = ELEMENT_HUES[el]
+        else:
+            import colorsys
+
+            hue = (sum((i + 1) * ord(c) for i, c in enumerate(el)) % 360) / 360.0
+            rgb = colorsys.hsv_to_rgb(hue, 0.85, 1.0)
+        _element_cmap_cache[el] = matplotlib.colors.LinearSegmentedColormap.from_list(
+            f"{el}_mono", [(0.0, 0.0, 0.0), rgb])
+    return _element_cmap_cache[el]
+
+
 def make_figure(orig_maps, sparse_maps, rec_maps, elem_meta, title, output_path, dpi=200,
-                electron_image=None):
+                electron_image=None, gamma=0.7):
     elements = list(orig_maps)
-    rows = [("Original", orig_maps, 0.35, 99.9)]
+    rows = [("Original", orig_maps, 99.9)]
     if sparse_maps is not None:
-        rows.append(("Sparse sample", sparse_maps, 0.5, 99.9))
-    rows.append(("BPFA reconstruction", rec_maps, 0.7, 99.5))
+        rows.append(("Sparse sample", sparse_maps, 99.9))
+    rows.append(("BPFA reconstruction", rec_maps, 99.5))
     n_rows = len(rows)
     n_el = len(elements)
     if electron_image is not None:
@@ -745,12 +814,14 @@ def make_figure(orig_maps, sparse_maps, rec_maps, elem_meta, title, output_path,
         )
     for col, name in enumerate(elements):
         energy, family = elem_meta[name]
-        for row, (label, maps, gamma, q) in enumerate(rows):
+        # Shared scale + gamma across rows for this element (monochromatic).
+        vmax = max(_robust_vmax(maps[name], q=q) for _label, maps, q in rows)
+        norm = PowerNorm(gamma=gamma, vmin=0.0, vmax=vmax)
+        cmap = element_colormap(name)
+        for row, (label, maps, _q) in enumerate(rows):
             data = maps[name]
-            vmax = _robust_vmax(data, q=q)
-            norm = PowerNorm(gamma=gamma, vmin=0.0, vmax=vmax)
             ax = axes[row][col]
-            im = ax.imshow(data, cmap="inferno", norm=norm, origin="upper",
+            im = ax.imshow(data, cmap=cmap, norm=norm, origin="upper",
                            interpolation="nearest", aspect="equal")
             ax.set_xticks([]); ax.set_yticks([])
             ax.set_title(f"{name} {family}α ({energy:.3f} keV)\n{label}", fontsize=11)
@@ -790,22 +861,30 @@ def main(argv=None):
     parser.add_argument("--mask-mode",
                         choices=["count", "spatial", "spatial-independent"],
                         default="count",
-                        help="count: keep fraction of nonzero voxels; spatial: keep fraction of "
+                        help="count: keep fraction of voxels; spatial: keep fraction of "
                              "pixels, same 2D mask in every channel; spatial-independent: independent "
                              "pixel mask per channel (default: count)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--train-electron", action=argparse.BooleanOptionalAction, default=False,
                         help="Train the dictionary on the electron image in the file (default: learn from EDS cube)")
     parser.add_argument("--patch-size", type=int, default=2)
-    parser.add_argument("--K", type=int, default=64)
+    parser.add_argument("--K", type=int, default=128)
     parser.add_argument("--step", type=int, default=1, help="Patch stride for EDS reconstruction")
     parser.add_argument("--iter", type=int, default=20, dest="n_iter", help="Gibbs iterations")
+    parser.add_argument("--burn-in", type=int, default=0,
+                        help="Burn-in iterations before posterior-mean collection (joint mode; "
+                             "total iterations = --burn-in + --collect when --collect > 0)")
+    parser.add_argument("--collect", type=int, default=0,
+                        help="Posterior-mean collection samples after --burn-in (joint mode; "
+                             "0 = return final Gibbs sample, as with --iter alone)")
     parser.add_argument("--electron-iter", type=int, default=None,
                         help="Iterations for electron dictionary training (default: --iter)")
     parser.add_argument("--electron-step", type=int, default=2,
                         help="Patch stride for electron dictionary training (default: 2)")
     parser.add_argument("--omega", type=float, default=10.0,
-                        help="Spectral GP length-scale in channels (joint mode only; default: 10)")
+                        help="Spectral GP length-scale in channels (joint mode only, with --use-gp; default: 10)")
+    parser.add_argument("--use-gp", action="store_true",
+                        help="Use the GP spectral prior in joint mode (default: non-GP BPFA, omega ignored)")
     parser.add_argument("--dict-max-patches", type=int, default=100_000,
                         help="Patch columns used to learn the dictionary in spatial joint mode (default: 100000)")
     parser.add_argument("--patch-batch", type=int, default=65_536,
@@ -817,8 +896,15 @@ def main(argv=None):
                              "(e.g. 'SEM-EDS: original vs BPFA reconstruction — Almandine Garnet, 10 kV')")
     parser.add_argument("--no-electron-panel", action="store_true",
                         help="Do not show the electron image panel on the left of the figure")
+    parser.add_argument("--gamma", type=float, default=0.7,
+                        help="PowerNorm gamma shared by original/sampled/reconstructed panels (default: 0.7)")
     parser.add_argument("--dpi", type=int, default=200)
     args = parser.parse_args(argv)
+
+    if args.burn_in < 0 or args.collect < 0:
+        parser.error("--burn-in and --collect must be >= 0")
+    collect_from = args.burn_in + 1 if args.collect > 0 else None
+    n_iter_eff = args.burn_in + args.collect if args.collect > 0 else args.n_iter
 
     input_path = Path(args.input)
     if not input_path.exists():
@@ -851,10 +937,23 @@ def main(argv=None):
     except (TypeError, ValueError):
         beam_kv_float = None
     crop = (min(args.crop, ny_full), min(args.crop, nx_full)) if args.crop else None
+    if not args.train_electron and args.mask_frac is None:
+        # No mask given: every value in the selected channels is observed,
+        # which at full resolution usually exceeds the patch-entry budget.
+        n_vox_all = (
+            crop[0] * crop[1] if crop else ny_full * nx_full
+        ) * len(subchannels)
+        est_entries = estimate_patch_entries(n_vox_all, args.patch_size, args.step)
+        if est_entries > MAX_PATCH_ENTRIES:
+            raise ValueError(
+                f"observing all values would create ~{est_entries:,} patch "
+                f"entries (budget {MAX_PATCH_ENTRIES:,}); use --mask-frac, "
+                f"--crop, a larger --step, fewer --elements, or --train-electron"
+            )
     vox = extract_voxels(input_path, args.slice, subchannels, crop=crop)
     shape = vox["shape"]
     print(f"Cube navigation shape={shape} (full {vox['full_shape']}); "
-          f"nonzero voxels in selected channels: {vox['y'].size}", flush=True)
+          f"voxels in selected channels: {vox['y'].size}", flush=True)
 
     orig_maps = integrate_maps(vox["y"], vox["x"], vox["sub"], vox["val"], shape, elem_subindices)
 
@@ -871,7 +970,7 @@ def main(argv=None):
                 vox["y"][keep], vox["x"][keep], vox["sub"][keep], vox["val"][keep],
                 shape, elem_subindices,
             )
-            print(f"Mask (count): kept {int(keep.sum())}/{vox['y'].size} nonzero voxels "
+            print(f"Mask (count): kept {int(keep.sum())}/{vox['y'].size} voxels "
                   f"({args.mask_frac:.0%})", flush=True)
         elif args.mask_mode == "spatial-independent":
             mask3d = np.empty((shape[0], shape[1], len(subchannels)), dtype=bool)
@@ -937,9 +1036,9 @@ def main(argv=None):
             mask_arg = mask2d if args.mask_mode == "spatial" else mask3d
             rec_maps, recon_info = reconstruct_joint_spatial_patchgrouped(
                 vox, shape, subchannels, elem_subindices, mask_arg,
-                patch_size=args.patch_size, n_iter=args.n_iter, K=args.K,
+                patch_size=args.patch_size, n_iter=n_iter_eff, K=args.K,
                 step=args.step, omega=args.omega, device=args.device,
-                seed=args.seed,
+                seed=args.seed, use_gp=args.use_gp, collect_from=collect_from,
                 dict_max_patches=args.dict_max_patches,
                 patch_batch=args.patch_batch,
             )
@@ -950,9 +1049,10 @@ def main(argv=None):
                 support = (vox["y"][keep], vox["x"][keep], vox["sub"][keep], vox["val"][keep])
             rec_maps, recon_info = reconstruct_joint(
                 vox, shape, subchannels, elem_subindices,
-                patch_size=args.patch_size, n_iter=args.n_iter, K=args.K,
+                patch_size=args.patch_size, n_iter=n_iter_eff, K=args.K,
                 step=args.step, omega=args.omega, device=args.device,
-                seed=args.seed, support=support,
+                seed=args.seed, support=support, use_gp=args.use_gp,
+                collect_from=collect_from,
             )
 
     # --- Outputs ------------------------------------------------------------
@@ -981,15 +1081,20 @@ def main(argv=None):
         except Exception as exc:  # noqa: BLE001 - panel is optional
             print(f"WARNING: could not load electron image for panel: {exc}", flush=True)
             electron_img = None
+    iter_desc = (
+        f"{n_iter_eff} (burn-in {args.burn_in} + collect {args.collect})"
+        if collect_from is not None else str(n_iter_eff)
+    )
+    gp_desc = "GP" if args.use_gp else "non-GP"
     title_lines = [
-        f"{title_head} - BPFA reconstruction ({dict_source})",
-        f"Iterations: {args.n_iter} | K: {args.K} | Step: {args.step} | Patch size: {args.patch_size} | "
-        f"Device: {args.device}" + ("" if args.train_electron else f" | Spectral GP omega: {args.omega:g} channels"),
+        f"{title_head} - BPFA reconstruction ({dict_source}, {gp_desc})",
+        f"Iterations: {iter_desc} | K: {args.K} | Step: {args.step} | Patch size: {args.patch_size} | "
+        f"Device: {args.device}" + ("" if (args.train_electron or not args.use_gp) else f" | Spectral GP omega: {args.omega:g} channels"),
         f"Mask: {mask_desc} | Reconstruction time: {fmt_time(recon_time)}"
         + (f" | Dictionary training: {fmt_time(train_time)}" if args.train_electron else ""),
     ]
     make_figure(orig_maps, sparse_maps, rec_maps, elem_meta, "\n".join(title_lines), fig_path,
-                dpi=args.dpi, electron_image=electron_img)
+                dpi=args.dpi, electron_image=electron_img, gamma=args.gamma)
 
     maps_out = {f"orig_{k}": v for k, v in orig_maps.items()}
     maps_out.update({f"rec_{k}": v for k, v in rec_maps.items()})
@@ -1009,7 +1114,9 @@ def main(argv=None):
         "mask_mode": (args.mask_mode if args.mask_frac is not None else None),
         "train_electron": bool(args.train_electron),
         "patch_size": args.patch_size, "K": args.K, "step": args.step,
-        "n_iter": args.n_iter, "omega": args.omega, "device": args.device, "seed": args.seed,
+        "n_iter": n_iter_eff, "burn_in": args.burn_in if collect_from is not None else 0,
+        "collect": args.collect, "collect_from": collect_from,
+        "omega": args.omega, "use_gp": args.use_gp, "device": args.device, "seed": args.seed,
         "beam_voltage_kv": beam_kv_float,
         "dictionary_training_time_s": train_time,
         "reconstruction": recon_info,

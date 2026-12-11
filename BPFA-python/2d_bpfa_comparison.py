@@ -40,6 +40,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.colors import PowerNorm
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -277,10 +278,10 @@ def _display_transforms(image: np.ndarray):
     return lo, hi
 
 
-def _to_display(img: np.ndarray, lo, hi):
+def _to_display(img: np.ndarray, lo, hi, gamma: float = 0.7):
     img = np.asarray(img, dtype=np.float64)
     if img.ndim == 3:
-        return np.clip((img - lo) / (hi - lo), 0.0, 1.0)
+        return np.clip((img - lo) / (hi - lo), 0.0, 1.0) ** gamma
     return img  # grayscale keeps its value range with vmin/vmax below
 
 
@@ -291,6 +292,7 @@ def make_comparison_figure(
     *,
     title: str,
     dpi: int = 180,
+    gamma: float = 0.7,
 ):
     """Save a 2-row comparison: full frame + centre crop, per sparsity."""
     image = np.asarray(image)
@@ -320,11 +322,13 @@ def make_comparison_figure(
                 x0 = (w - cw) // 2
                 view = img[y0 : y0 + ch, x0 : x0 + cw]
                 panel_title = "center crop" if col == 0 else f"crop ({sparsity:.0%})"
-            disp = _to_display(view, lo, hi)
+            disp = _to_display(view, lo, hi, gamma=gamma)
             if is_color:
                 ax.imshow(disp, interpolation="nearest")
             else:
-                ax.imshow(disp, cmap="gray", vmin=lo, vmax=hi, interpolation="nearest")
+                ax.imshow(disp, cmap="gray",
+                          norm=PowerNorm(gamma=gamma, vmin=lo, vmax=hi),
+                          interpolation="nearest")
             ax.set_title(panel_title, fontsize=10)
             ax.set_xticks([])
             ax.set_yticks([])
@@ -355,11 +359,13 @@ def main():
     )
     parser.add_argument("--patch-size", type=int, default=8)
     parser.add_argument("--iter", type=int, default=30, dest="n_iter")
-    parser.add_argument("--K", type=int, default=64)
+    parser.add_argument("--K", type=int, default=128)
     parser.add_argument("--step", type=int, default=4)
     parser.add_argument("--omega", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", choices=["cpu", "gpu"], default="cpu")
+    parser.add_argument("--gamma", type=float, default=0.7,
+                        help="Display PowerNorm gamma shared by original/reconstructions (default: 0.7)")
     parser.add_argument("--dpi", type=int, default=180)
     parser.add_argument("--crop", type=int, default=None,
                         help="Optional square top-left crop in pixels, for quick tests")
@@ -400,7 +406,7 @@ def main():
         f"{Path(args.input).name} | patch={args.patch_size} K={args.K} "
         f"iter={args.n_iter} step={args.step} device={args.device}"
     )
-    make_comparison_figure(image, results, output, title=title, dpi=args.dpi)
+    make_comparison_figure(image, results, output, title=title, dpi=args.dpi, gamma=args.gamma)
 
     print("\nSummary")
     print("sparsity  observed   PSNR_full(dB)  PSNR_missing(dB)  time(s)")
