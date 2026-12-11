@@ -269,9 +269,10 @@ def _reconstruct_single_band_active(
     """Reconstruct one EDS channel with a fixed spatial dictionary.
 
     Only patches containing at least one observed voxel in this channel are
-    passed to the Gibbs sampler.  With ``provided_mask=None`` every finite
-    voxel is observed (zero counts included), so all patches are active;
-    pass an explicit mask to restrict the observed set.
+    passed to the Gibbs sampler (all other patches would be prior draws and
+    reconstruct to zero under the sparse usage prior).  This makes the
+    per-channel fixed-dictionary reconstruction tractable for a 1024-channel
+    cube: most channels touch only a few hundred patches.
 
     Returns ``(band_reconstruction, losses)``.
     """
@@ -279,7 +280,11 @@ def _reconstruct_single_band_active(
     n1, n2 = band_data.shape
     ps = int(patch_size)
     if provided_mask is None:
-        ys, xs = np.nonzero(np.isfinite(band_data))
+        ys, xs = np.nonzero(band_data)
+        if ys.size:
+            vals = band_data[ys, xs]
+            keep = np.isfinite(vals) & (vals != 0)
+            ys, xs = ys[keep], xs[keep]
     else:
         ys, xs = np.nonzero(np.asarray(provided_mask, dtype=bool))
     if ys.size == 0:
@@ -295,7 +300,7 @@ def _reconstruct_single_band_active(
     xx = Ox[:, None] + dj[None, :]
     gathered = band_data[yy, xx]
     if provided_mask is None:
-        obs = np.isfinite(gathered)
+        obs = np.isfinite(gathered) & (gathered != 0)
     else:
         obs = np.asarray(provided_mask, dtype=bool)[yy, xx]
 

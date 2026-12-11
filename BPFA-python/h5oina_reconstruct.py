@@ -14,7 +14,7 @@ and one column per requested element.
 Options
 -------
 - Random mask: ``--mask-frac 0.3`` keeps 30% of the observed entries.
-  ``--mask-mode count`` (default) subsamples voxels;
+  ``--mask-mode count`` (default) subsamples nonzero voxels;
   ``--mask-mode spatial`` subsamples pixels (same 2D mask in every
   channel); ``--mask-mode spatial-independent`` subsamples pixels
   independently in every channel. Spatial joint reconstruction learns
@@ -173,20 +173,16 @@ def resolve_windows(h5file, slice_name, tokens, half_width_kev):
 
 
 # ---------------------------------------------------------------------------
-# Spectrum extraction (all voxels in the selected channels, zeros included)
+# Spectrum extraction (nonzero voxels in the selected channels only)
 # ---------------------------------------------------------------------------
 
 def extract_voxels(path, slice_name, subchannels, crop=None):
-    """Scan the Spectrum dataset once; return all voxels in subchannels.
-
-    Zero counts are included (they are measured values); callers that want
-    a sparse observed set must subsample/mask explicitly.
+    """Scan the Spectrum dataset once; return nonzero voxels in subchannels.
 
     Returns dict with y, x, sub (index into subchannels), val arrays, the
     (possibly cropped) navigation shape, and the full shape.
     """
     ys_l, xs_l, ss_l, vs_l = [], [], [], []
-    sub_idx = np.arange(len(subchannels), dtype=np.int32)
     with h5py.File(path, "r") as f:
         resolved, eds_grp = OIread._find_eds_group(f, slice_name=slice_name)
         hdr = eds_grp["Header"]
@@ -201,28 +197,30 @@ def extract_voxels(path, slice_name, subchannels, crop=None):
         for s in range(0, n_pix, block):
             e = min(s + block, n_pix)
             chunk = np.asarray(spec_ds[s:e][:, cols])
-            pix = np.arange(s, e)
+            py, pc = np.nonzero(chunk)
+            if py.size == 0:
+                continue
+            vals = chunk[py, pc].astype(np.int32)
+            pix = py.astype(np.int64) + s
             yy = pix // nx_full
             xx = pix % nx_full
             if crop is not None:
-                keep_pix = (yy < crop[0]) & (xx < crop[1])
-                yy, xx, chunk = yy[keep_pix], xx[keep_pix], chunk[keep_pix]
-            if yy.size == 0:
-                continue
-            ys_l.append(np.repeat(yy, len(subchannels)).astype(np.int32))
-            xs_l.append(np.repeat(xx, len(subchannels)).astype(np.int32))
-            ss_l.append(np.tile(sub_idx, yy.size))
-            vs_l.append(np.asarray(chunk).astype(np.int32).ravel())
-    if ys_l:
-        y = np.concatenate(ys_l)
-        x = np.concatenate(xs_l)
-        sub = np.concatenate(ss_l)
-        val = np.concatenate(vs_l)
-    else:
-        y = x = sub = val = np.empty(0, dtype=np.int32)
+                keep = (yy < crop[0]) & (xx < crop[1])
+                yy, xx, pc, vals = yy[keep], xx[keep], pc[keep], vals[keep]
+                if yy.size == 0:
+                    continue
+            ys_l.append(yy.astype(np.int32))
+            xs_l.append(xx.astype(np.int32))
+            ss_l.append(pc.astype(np.int32))
+            vs_l.append(vals)
+    y = np.concatenate(ys_l) if ys_l else np.empty(0, dtype=np.int32)
+    x = np.concatenate(xs_l) if xs_l else np.empty(0, dtype=np.int32)
+    sub = np.concatenate(ss_l) if ss_l else np.empty(0, dtype=np.int32)
+    val = np.concatenate(vs_l) if vs_l else np.empty(0, dtype=np.int32)
+    keep = val != 0
     shape = (crop[0], crop[1]) if crop else (ny_full, nx_full)
     return {
-        "y": y, "x": x, "sub": sub, "val": val,
+        "y": y[keep], "x": x[keep], "sub": sub[keep], "val": val[keep],
         "shape": shape, "full_shape": (ny_full, nx_full),
     }
 
@@ -861,7 +859,7 @@ def main(argv=None):
     parser.add_argument("--mask-mode",
                         choices=["count", "spatial", "spatial-independent"],
                         default="count",
-                        help="count: keep fraction of voxels; spatial: keep fraction of "
+                        help="count: keep fraction of nonzero voxels; spatial: keep fraction of "
                              "pixels, same 2D mask in every channel; spatial-independent: independent "
                              "pixel mask per channel (default: count)")
     parser.add_argument("--seed", type=int, default=0)
@@ -937,23 +935,10 @@ def main(argv=None):
     except (TypeError, ValueError):
         beam_kv_float = None
     crop = (min(args.crop, ny_full), min(args.crop, nx_full)) if args.crop else None
-    if not args.train_electron and args.mask_frac is None:
-        # No mask given: every value in the selected channels is observed,
-        # which at full resolution usually exceeds the patch-entry budget.
-        n_vox_all = (
-            crop[0] * crop[1] if crop else ny_full * nx_full
-        ) * len(subchannels)
-        est_entries = estimate_patch_entries(n_vox_all, args.patch_size, args.step)
-        if est_entries > MAX_PATCH_ENTRIES:
-            raise ValueError(
-                f"observing all values would create ~{est_entries:,} patch "
-                f"entries (budget {MAX_PATCH_ENTRIES:,}); use --mask-frac, "
-                f"--crop, a larger --step, fewer --elements, or --train-electron"
-            )
     vox = extract_voxels(input_path, args.slice, subchannels, crop=crop)
     shape = vox["shape"]
     print(f"Cube navigation shape={shape} (full {vox['full_shape']}); "
-          f"voxels in selected channels: {vox['y'].size}", flush=True)
+          f"nonzero voxels in selected channels: {vox['y'].size}", flush=True)
 
     orig_maps = integrate_maps(vox["y"], vox["x"], vox["sub"], vox["val"], shape, elem_subindices)
 
@@ -970,7 +955,7 @@ def main(argv=None):
                 vox["y"][keep], vox["x"][keep], vox["sub"][keep], vox["val"][keep],
                 shape, elem_subindices,
             )
-            print(f"Mask (count): kept {int(keep.sum())}/{vox['y'].size} voxels "
+            print(f"Mask (count): kept {int(keep.sum())}/{vox['y'].size} nonzero voxels "
                   f"({args.mask_frac:.0%})", flush=True)
         elif args.mask_mode == "spatial-independent":
             mask3d = np.empty((shape[0], shape[1], len(subchannels)), dtype=bool)
