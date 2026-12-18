@@ -1,0 +1,321 @@
+"""Patch (subregion) extraction and reassembly for BPFA-EM.
+
+Implements the "batch generation / signal unwrapping" and
+"reconstruction / signal wrapping" steps of Wells thesis §3.2.1 and
+§3.2.5, in a *partial unwrap* form: patches for a mini-batch are
+gathered on the fly from their origins instead of materialising the
+full unwrapped patch matrix for the whole dataset.
+
+Data layout
+-----------
+A dataset is a 3-D array ``(H, W, C)`` (a 2-D image is ``C == 1``).
+A patch is a ``(ph, pw, C)`` sub-cube; it always spans **all**
+channels (joint spectral-spatial model).  Patch vectors flatten the
+sub-cube in C order, i.e. patch index ``((di * pw) + dj) * C + c``
+for row offset ``di``, column offset ``dj`` and channel ``c``.
+
+Patch origins along an axis of length ``n`` are
+``0, step, 2*step, ...`` with the last legal origin ``n - patch``
+appended if the stride does not land on it (so edge pixels are
+always covered).  Patch ``p = iy * Nj + ix`` has origin
+``(origins_y[iy], origins_x[ix])`` (row-major patch index).
+"""
+
+from __future__ import annotations
+
+import operator
+from dataclasses import dataclass
+
+import numpy as np
+
+
+def _as_int(value, name: str) -> int:
+    """Return ``value`` as a plain int, rejecting bools and non-integers."""
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be an integer, got {value!r}.")
+    try:
+        return operator.index(value)
+    except TypeError:
+        raise TypeError(f"{name} must be an integer, got {value!r}.") from None
+
+
+def patch_origins(n: int, patch_size: int, step: int) -> np.ndarray:
+    """Return the 0-based patch origins along one spatial axis."""
+    n = _as_int(n, "n")
+    patch_size = _as_int(patch_size, "patch_size")
+    step = _as_int(step, "step")
+    if patch_size < 1:
+        raise ValueError(f"patch_size must be >= 1, got {patch_size}.")
+    if step < 1:
+        raise ValueError(f"step must be >= 1, got {step}.")
+    if n < 1:
+        raise ValueError(f"n must be >= 1, got {n}.")
+    if patch_size > n:
+        raise ValueError(
+            f"patch_size ({patch_size}) exceeds axis length ({n})."
+        )
+    origins = np.arange(0, n - patch_size + 1, step)
+    if len(origins) == 0 or origins[-1] != n - patch_size:
+        origins = np.append(origins, n - patch_size)
+    return origins
+
+
+def _as_patch_size(patch_size) -> tuple[int, int]:
+    """Normalise ``patch_size`` (int or ``(ph, pw)``) to ``(ph, pw)``."""
+    if isinstance(patch_size, bool):
+        raise TypeError("patch_size must be an int or a (ph, pw) tuple.")
+    try:
+        return (_as_int(patch_size, "patch_size"),) * 2
+    except TypeError:
+        pass
+    try:
+        ph, pw = patch_size
+    except (TypeError, ValueError) as exc:
+        raise TypeError(
+            "patch_size must be an int or a (ph, pw) tuple of two ints."
+        ) from exc
+    return (_as_int(ph, "patch_size[0]"), _as_int(pw, "patch_size[1]"))
+
+
+@dataclass(frozen=True)
+class PatchGrid:
+    """Geometry of all overlapping patches of a dataset.
+
+    Parameters
+    ----------
+    shape:
+        Spatial shape ``(H, W)`` of the dataset.
+    channels:
+        Number of channels ``C`` (1 for a grayscale image).
+    patch_size:
+        ``(ph, pw)`` spatial patch shape, or a single int for square.
+    step:
+        Stride between patch origins; must be ``<= patch_size`` in
+        each dimension so every pixel is covered by some patch.
+    """
+
+    shape: tuple[int, int]
+    channels: int = 1
+    patch_size: tuple[int, int] | int = 8
+    step: int = 1
+
+    def __post_init__(self):
+        shape = tuple(self.shape)
+        if len(shape) != 2:
+            raise ValueError(f"shape must be (H, W), got {shape!r}.")
+        h = _as_int(shape[0], "shape[0]")
+        w = _as_int(shape[1], "shape[1]")
+        if h < 1 or w < 1:
+            raise ValueError(f"shape entries must be >= 1, got {shape!r}.")
+        channels = _as_int(self.channels, "channels")
+        if channels < 1:
+            raise ValueError(f"channels must be >= 1, got {channels}.")
+        ph, pw = _as_patch_size(self.patch_size)
+        step = _as_int(self.step, "step")
+        if step < 1:
+            raise ValueError(f"step must be >= 1, got {step}.")
+        if step > ph or step > pw:
+            raise ValueError(
+                f"step ({step}) must be <= patch_size ({ph}, {pw}) so "
+                "that every pixel is covered by at least one patch."
+            )
+        object.__setattr__(self, "shape", (h, w))
+        object.__setattr__(self, "channels", channels)
+        object.__setattr__(self, "patch_size", (ph, pw))
+        object.__setattr__(self, "step", step)
+        object.__setattr__(self, "_origins_y", patch_origins(h, ph, step))
+        object.__setattr__(self, "_origins_x", patch_origins(w, pw, step))
+
+    @property
+    def origins_y(self) -> np.ndarray:
+        return self._origins_y
+
+    @property
+    def origins_x(self) -> np.ndarray:
+        return self._origins_x
+
+    @property
+    def n_patches(self) -> int:
+        return int(self._origins_y.size * self._origins_x.size)
+
+    @property
+    def patch_len(self) -> int:
+        ph, pw = self.patch_size
+        return int(ph * pw * self.channels)
+
+    def all_origins(self) -> tuple[np.ndarray, np.ndarray]:
+        """``(oy, ox)`` origin arrays for every patch, row-major order."""
+        oy = np.repeat(self._origins_y, self._origins_x.size)
+        ox = np.tile(self._origins_x, self._origins_y.size)
+        return oy, ox
+
+    def coverage_counts(self) -> np.ndarray:
+        """Number of patches covering each voxel, shape ``(H, W, C)``-spatial.
+
+        Returns an ``(H, W)`` int array (the same count applies to
+        every channel, since patches span all channels).
+        """
+        counts = np.zeros(self.shape, dtype=np.int64)
+        oy, ox = self.all_origins()
+        ph, pw = self.patch_size
+        for pi in range(self.n_patches):
+            counts[oy[pi] : oy[pi] + ph, ox[pi] : ox[pi] + pw] += 1
+        return counts
+
+
+def unwrap_batch(
+    data: np.ndarray,
+    mask: np.ndarray,
+    grid: PatchGrid,
+    indices: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Gather patches ``indices`` from ``data``/``mask`` (partial unwrap).
+
+    Parameters
+    ----------
+    data:
+        Dataset of shape ``(H, W, C)`` (2-D input is treated as C=1
+        by the caller; see :func:`as_cube`).
+    mask:
+        Boolean observation mask of the same shape; ``True`` = observed.
+    grid:
+        Patch geometry matching ``data``.
+    indices:
+        Patch indices (row-major, see :class:`PatchGrid`).
+
+    Returns
+    -------
+    X, M:
+        Patch matrix ``(len(indices), patch_len)`` and its boolean
+        observation mask.  Unobserved entries of ``X`` are 0.
+    """
+    indices = np.asarray(indices)
+    if indices.ndim != 1:
+        raise ValueError(f"indices must be 1-D, got shape {indices.shape}.")
+    if indices.size and (indices.min() < 0 or indices.max() >= grid.n_patches):
+        raise ValueError(
+            f"patch indices out of range [0, {grid.n_patches})."
+        )
+    data = np.asarray(data)
+    mask = np.asarray(mask, dtype=bool)
+    if data.shape != (grid.shape[0], grid.shape[1], grid.channels):
+        raise ValueError(
+            f"data shape {data.shape} does not match grid "
+            f"{(grid.shape[0], grid.shape[1], grid.channels)}."
+        )
+    if mask.shape != data.shape:
+        raise ValueError(f"mask shape {mask.shape} != data shape {data.shape}.")
+
+    oy_all, ox_all = grid.all_origins()
+    oy = oy_all[indices]
+    ox = ox_all[indices]
+    ph, pw = grid.patch_size
+    channels = grid.channels
+    batch = indices.size
+    X = np.zeros((batch, grid.patch_len), dtype=np.float64)
+    M = np.zeros((batch, grid.patch_len), dtype=bool)
+    for di in range(ph):
+        for dj in range(pw):
+            cols = slice(((di * pw) + dj) * channels, ((di * pw) + dj + 1) * channels)
+            X[:, cols] = data[oy + di, ox + dj, :]
+            M[:, cols] = mask[oy + di, ox + dj, :]
+    X = np.where(M, X, 0.0)
+    return X, M
+
+
+def fold_patches(
+    predictions: np.ndarray,
+    oy: np.ndarray,
+    ox: np.ndarray,
+    grid: PatchGrid,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Average patch predictions back into a dataset (signal wrapping).
+
+    Parameters
+    ----------
+    predictions:
+        ``(len(oy), patch_len)`` patch predictions.
+    oy, ox:
+        Origin of each prediction row.
+
+    Returns
+    -------
+    recon, counts:
+        ``recon`` of shape ``(H, W, C)`` (mean of covering patch
+        predictions; 0 where no patch covers a voxel) and the
+        per-voxel covering-patch ``counts`` of shape ``(H, W)``.
+    """
+    predictions = np.asarray(predictions, dtype=np.float64)
+    oy = np.asarray(oy)
+    ox = np.asarray(ox)
+    if predictions.ndim != 2 or predictions.shape[1] != grid.patch_len:
+        raise ValueError(
+            f"predictions must have shape (B, {grid.patch_len}), "
+            f"got {predictions.shape}."
+        )
+    if oy.shape != (predictions.shape[0],) or ox.shape != oy.shape:
+        raise ValueError("oy/ox must be 1-D with one origin per prediction row.")
+    h, w = grid.shape
+    channels = grid.channels
+    ph, pw = grid.patch_size
+    acc = np.zeros((h * w, channels), dtype=np.float64)
+    counts = np.zeros(h * w, dtype=np.int64)
+    pred3 = predictions.reshape(-1, ph, pw, channels)
+    for di in range(ph):
+        for dj in range(pw):
+            flat = (oy + di) * w + (ox + dj)
+            vals = pred3[:, di, dj, :]
+            for c in range(channels):
+                acc[:, c] += np.bincount(
+                    flat, weights=vals[:, c], minlength=h * w
+                )
+            counts += np.bincount(flat, minlength=h * w)
+    recon = np.zeros_like(acc)
+    nz = counts > 0
+    recon[nz] = acc[nz] / counts[nz, None]
+    return recon.reshape(h, w, channels), counts.reshape(h, w)
+
+
+def as_cube(data) -> tuple[np.ndarray, bool]:
+    """Return ``(data3, was_2d)`` with ``data3`` of shape ``(H, W, C)``."""
+    arr = np.asarray(data)
+    if arr.ndim == 2:
+        return arr[:, :, np.newaxis], True
+    if arr.ndim == 3:
+        return arr, False
+    raise ValueError(
+        f"data must be 2-D (image) or 3-D (cube), got shape {arr.shape}."
+    )
+
+
+def as_mask(mask, data_shape: tuple[int, int, int], data=None) -> np.ndarray:
+    """Normalise an observation mask to ``data_shape`` boolean.
+
+    ``None`` means "every finite entry is observed" (zeros count as
+    measured).  A 2-D mask is broadcast over channels.
+    """
+    if mask is None:
+        if data is None:
+            raise ValueError("data is required when mask is None.")
+        return np.isfinite(np.asarray(data))
+    m = np.asarray(mask)
+    if m.dtype != bool:
+        m = m.astype(bool)
+    if m.ndim == 2 and m.shape == data_shape[:2]:
+        return np.broadcast_to(m[:, :, np.newaxis], data_shape).copy()
+    if m.shape != data_shape:
+        raise ValueError(
+            f"mask shape {m.shape} does not match data shape {data_shape} "
+            "(a 2-D (H, W) spatial mask is also accepted)."
+        )
+    return m
+
+
+__all__ = [
+    "PatchGrid",
+    "as_cube",
+    "as_mask",
+    "fold_patches",
+    "patch_origins",
+    "unwrap_batch",
+]

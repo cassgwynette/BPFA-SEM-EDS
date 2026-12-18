@@ -1,0 +1,37 @@
+[project]
+name = "bpfa-em"
+version = "0.1.0"
+description = "Online (mini-batch) BPFA-EM dictionary learning for inpainting images and EDS cubes (Sertoglu & Paisley 2015; Wells thesis Ch. 3)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "CompressedImaging contributors" }]
+keywords = ["BPFA", "dictionary learning", "EM", "inpainting", "EDS", "sparse coding"]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "h5py>=3.8",
+]
+
+[project.optional-dependencies]
+images = [
+    "Pillow>=9.0",
+    "tifffile>=2022.0",
+    "matplotlib>=3.5",
+]
+dev = [
+    "pytest>=7.0",
+]
+
+[project.scripts]
+bpfa-em = "bpfa_em.cli:main"
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["bpfa_em*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

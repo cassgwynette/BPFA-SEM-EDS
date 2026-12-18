@@ -14,6 +14,7 @@ application scripts built on top of it.
 | Path | Contents |
 |---|---|
 | `BPFA-python/` | **Current package.** Optimised sampler `bpfa_fast` (CPU + Intel XPU GPU), file readers (`OIread.py`, `SEM-EDS.py`) and reconstruction-comparison drivers (`h5oina_reconstruct.py`, `2d_bpfa_comparison.py`). This is the package to use. |
+| `BPFA-EM/` | Standalone **online BPFA-EM** package (`bpfa_em`): stochastic/mini-batch EM dictionary learning (Sertoglu & Paisley 2015; Wells thesis Ch. 3) for 2-D images and `.h5oina` EDS cubes, with CLI. See `BPFA-EM/README.md`. |
 | `experiments/` | Non-core drivers kept out of the package folder: sampler self-checks (`selftest.py`), electron GPU reconstruction (`run_electron_gpu_recon.py`), fast-sampler wrapper (`run_electron_comparison_fast.py`), dwell-time sampling experiment (`dwell_time_sampling.py`), dense-cube spatial-mask investigation (`dense_spatial_mask.py`). |
 | `BPFA-dep/` | Original reference Python port (package name `bpfa`), kept for comparison and regression tests. Deprecated — prefer `bpfa_fast`. |
 | `BPFA-master/` | MATLAB originals (reference only). |
@@ -61,12 +62,13 @@ import bpfa_fast
 
 rec = bpfa_fast.bpfa(
     Y,                 # (n1, n2) image or (n1, n2, n_band) cube
-    mask,              # None (infer finite & non-zero), (n1, n2), or (n1, n2, n_band)
+    mask,              # None (every finite entry observed), (n1, n2), or (n1, n2, n_band)
     patch_size=2,
     n_iter=100,
     K=64,
     step=1,
-    omega=10.0,        # spectral GP length-scale, in channels (see note below)
+    use_gp=True,       # enable the spectral GP prior (default False: non-GP BPFA)
+    omega=10.0,        # spectral GP length-scale, in channels (only used with use_gp=True)
     rng=np.random.default_rng(0),
     device="gpu",      # "cpu" (default) or "gpu" (Intel XPU, sparse float32 only)
     return_losses=True,
@@ -75,10 +77,12 @@ rec = bpfa_fast.bpfa(
 
 Key arguments:
 
-- `mask=None` treats finite, non-zero entries as observed — the right
-  choice for already-sparse SEM-EDS cubes. A 2-D mask applies the same
-  spatial pattern to all bands; a 3-D mask is per-voxel.
-- `omega` is the GP spectral length-scale **in channel units**. The
+- `mask=None` treats every finite entry as observed (zeros included).
+  For already-sparse SEM-EDS cubes pass an explicit finite-and-non-zero
+  mask instead. A 2-D mask applies the same spatial pattern to all
+  bands; a 3-D mask is per-voxel.
+- `omega` is the GP spectral length-scale **in channel units** (only
+  used with `use_gp=True`). The
   library default (1.0) is fine for single-band images. For EDS cubes,
   values around 5–25 channels (peak-width scale) decorrelate the element
   maps; the historic default `omega = n_band` (1024) over-smooths spectra
@@ -105,6 +109,23 @@ rec = bpfa(Y, mask, patch_size=2, n_iter=100, K=128,
            rng=np.random.default_rng(0), low_memory=True)
 # bpfa_gp(..., method="dense" | "sparse")  — dense kept as reference
 # vectorize_patch(..., sparse=True)        — support-only patch matrix
+```
+
+### Online BPFA-EM (`BPFA-EM/`, package `bpfa_em`)
+
+Deterministic mini-batch EM (no Gibbs sampling): selective-E-step
+sparse coding plus `rho_t`-blended dictionary / `q(pi)` updates,
+for masked images and EDS cubes, with streaming `partial_fit`:
+
+```bash
+uv pip install -e BPFA-EM   # or: cd BPFA-EM && pip install -e .
+bpfa-em info "map.h5oina"
+bpfa-em reconstruct image.tiff --mask-frac 0.25 --output rec.npy
+bpfa-em reconstruct "map.h5oina" --elements C O Si Al --mask-frac 0.3 --output rec.npz
+# Sparse-sampling sweep (2/5/10/20/30% observed) with Original/Sparse/Reconstruction
+# figure + PSNR/SSIM; for .h5oina also window integrals + electron image panel
+bpfa-em sparse-compare image.tiff --output figures/image_sparse.png
+bpfa-em sparse-compare "map.h5oina" --elements C O Si Al --crop 256
 ```
 
 ### `.h5oina` driver (recommended)
