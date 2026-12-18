@@ -1,224 +1,269 @@
-# Compressed Imaging — Python BPFA
+# Compressed Imaging — BPFA-EM
 
-This is a Python implementation of the MATLAB code in this repo:
-<https://github.com/etienne-monier/BPFA>
+The tracked code in this repository is **BPFA-EM** (`BPFA-EM/`, import
+package `bpfa_em`, distribution `bpfa-em`): a pure NumPy/SciPy (CPU)
+implementation of online (mini-batch / stochastic EM) **Beta Process
+Factor Analysis** dictionary learning for inpainting 2-D images and
+hyperspectral SEM-EDS cubes from subsampled/masked observations.
 
-It implements **Beta Process Factor Analysis (BPFA)** — a Bayesian
-dictionary-learning model for reconstructing (hyper)spectral images from
-incomplete observations — as a blocked Gibbs sampler, together with an
-optimised implementation (`bpfa_fast`, CPU and Intel GPU) and SEM-EDS
-application scripts built on top of it.
+It implements Sertoglu & Paisley's BPFA-EM (EUSIPCO 2015) in the online
+formulation of Wells' thesis *Computational Methods for Real-Time
+Subsampled STEM* (Univ. of Liverpool, 2024), Ch. 3: selective-E-step
+sparse coding (Eq. 12) alternating with `rho_t`-blended dictionary
+(Eq. 19) and `q(pi)` (Eq. 20–21) updates on mini-batches. Unlike a
+Gibbs sampler it is deterministic MAP-EM: there is no MCMC, dictionary
+size is pruned by the beta-Bernoulli prior, and models can be trained
+streaming, patch batch by patch batch, with `partial_fit`.
 
-## Repository layout
+> **History.** Earlier iterations of this repo contained a Gibbs-sampler
+> BPFA (`bpfa_fast`, CPU/Intel-GPU, formerly `BPFA-python/`), a reference
+> port (`bpfa`, formerly `BPFA-dep/`), application drivers
+> (`h5oina_reconstruct.py`, `SEM-EDS.py`, …) and experiment scripts.
+> Those were removed from the tracked tree in commit `736864f`
+> ("removed older BPFA package that could not run on very large files")
+> and are **not** part of the current package — they remain available in
+> git history before that commit (and may exist as untracked local
+> working copies). Instructions in older figures/README revisions that
+> reference them no longer apply to a fresh clone. The root
+> `pyproject.toml`/`uv.lock` are likewise retained from that earlier
+> workspace (HyperSpy / PyTorch-XPU environment for the removed GPU
+> sampler); `bpfa_em` does not need them — see Installation below.
+
+## Repository layout (tracked files)
 
 | Path | Contents |
 |---|---|
-| `BPFA-python/` | **Current package.** Optimised sampler `bpfa_fast` (CPU + Intel XPU GPU), file readers (`OIread.py`, `SEM-EDS.py`) and reconstruction-comparison drivers (`h5oina_reconstruct.py`, `2d_bpfa_comparison.py`). This is the package to use. |
-| `BPFA-EM/` | Standalone **online BPFA-EM** package (`bpfa_em`): stochastic/mini-batch EM dictionary learning (Sertoglu & Paisley 2015; Wells thesis Ch. 3) for 2-D images and `.h5oina` EDS cubes, with CLI. See `BPFA-EM/README.md`. |
-| `experiments/` | Non-core drivers kept out of the package folder: sampler self-checks (`selftest.py`), electron GPU reconstruction (`run_electron_gpu_recon.py`), fast-sampler wrapper (`run_electron_comparison_fast.py`), dwell-time sampling experiment (`dwell_time_sampling.py`), dense-cube spatial-mask investigation (`dense_spatial_mask.py`). |
-| `BPFA-dep/` | Original reference Python port (package name `bpfa`), kept for comparison and regression tests. Deprecated — prefer `bpfa_fast`. |
-| `BPFA-master/` | MATLAB originals (reference only). |
-| `BPFA-Cpp/` | C++ / OpenCL experiment (separate driver scripts). |
-| `src/compressed_imaging/` | Root project application package (declared in the root `pyproject.toml`). |
-| `BPFA-python/h5oina_reconstruct.py`, `BPFA-python/SEM-EDS.py`, `BPFA-python/OIread.py` | Application drivers: end-to-end `.h5oina` → BPFA → element-map figure pipeline, `.hspy` SEM-EDS reconstruction, and `.h5oina` → `.hspy` conversion. |
-| `BPFA-python/2d_bpfa_comparison.py` | General 2-D image masked-reconstruction comparison (any grayscale/colour image file). |
-| `figures/` | Example outputs from the experiments below. |
-| `h5py/EmilysGarnet/`, `h5oina/EmilysGarnet/` | Example SEM-EDS / electron-image data (converted `.hspy` files and raw `.h5oina` files) used in the experiments (local data; bring your own files or adjust paths). |
+| `BPFA-EM/bpfa_em/model.py` | `BPFAEM` model: mini-batch sparse coding, dictionary/`q(pi)` updates, `fit` / `fit_reconstruct` / `reconstruct`, streaming `partial_fit` / `sparse_code` |
+| `BPFA-EM/bpfa_em/patches.py` | Patch geometry (`PatchGrid`, origins, unwrap/fold) shared by images and cubes; patches always span all channels |
+| `BPFA-EM/bpfa_em/io.py` | Readers: 2-D images (TIFF/PNG/JPEG/…, `.npy`/`.npz`) and Oxford `.h5oina` EDS files (spectrum windows or Window-Integral maps, electron image, header info) without materialising a full 1024-channel cube |
+| `BPFA-EM/bpfa_em/elements.py` | Element line energies (Kα/Lα) and energy-window → channel mapping |
+| `BPFA-EM/bpfa_em/sparse_compare.py` | Sparse-sampling sweep at several observed fractions: `run_sparse_sampling_sweep`, `make_random_mask`, `psnr`/`ssim`, Original/Sparse/Reconstruction figures |
+| `BPFA-EM/bpfa_em/cli.py`, `__main__.py` | `bpfa-em` command line: `info`, `extract`, `reconstruct`, `sparse-compare` |
+| `BPFA-EM/examples/` | `demo.py` (synthetic image + cube, no external data) and `sparse_sampling_comparison.py` (standalone wrapper for the sweep) |
+| `BPFA-EM/tests/` | pytest suite, 34 tests (see Tests below); synthetic `.h5oina` writer included, no real data files needed |
+| `BPFA-EM/pyproject.toml` | Package metadata: core deps `numpy`, `scipy`, `h5py`; extras `images` (Pillow, tifffile, matplotlib) and `dev` (pytest); `bpfa-em` entry point |
+| `README.md` (this file) | The repository's only README: package documentation — algorithm, installation, usage, parameters, tests, limitations, references |
+| `pyproject.toml`, `uv.lock` | Legacy root workspace environment (not required for `bpfa_em`) |
 
-## Environment (reproduction)
+## Installation
 
-Requirements: Python ≥ 3.12 and [uv](https://docs.astral.sh/uv/).
-For GPU support you additionally need a compatible Intel GPU (XPU) with
-current drivers — the GPU backend was verified on an Intel Arc B390.
+Requires Python ≥ 3.10. From the `BPFA-EM/` directory:
 
 ```bash
-git clone <this-repo> && cd CompressedImaging
-
-# CPU environment (locked by the root pyproject.toml / uv.lock)
-uv sync
-
-# GPU support: adds the locked PyTorch XPU build (torch 2.9.1+xpu)
-uv sync --extra gpu
+cd BPFA-EM
+python -m pip install -e .            # core: numpy, scipy, h5py
+python -m pip install -e '.[images]'  # + Pillow/tifffile (TIFF/PNG/JPEG) and matplotlib (figures)
+python -m pip install -e '.[dev]'     # + pytest   (combine extras as '.[images,dev]')
+bpfa-em --help
 ```
 
-Notes:
+If this repository's existing root `.venv` (which has heavier deps such
+as HyperSpy) is available, it can be used directly without reinstalling:
+`../.venv/bin/python -m pytest tests/` from `BPFA-EM/`, and the example
+scripts run with that interpreter (the test suite adds the package to
+`sys.path` itself; `examples/sparse_sampling_comparison.py` does too).
 
-- `bpfa_fast` is **not** installed by the lockfile; scripts add
-  `BPFA-python/` to `sys.path` (or set `PYTHONPATH=BPFA-python`).
-  The deprecated reference package can be installed editable if needed:
-  `uv pip install -e BPFA-dep` (plus `pytest` to run its tests).
-- A plain `uv sync` (without `--extra gpu`) gives the CPU-only environment.
+## Algorithm
+
+Per mini-batch `C_t` (Sertoglu Eq. 17–21):
+
+1. **Sparse coding** — selective E-step (Algorithm 1 / Eq. 12):
+   greedily add the atom with the largest expected log-likelihood
+   gain `ξ_j⁺ − ξ_j⁻ > 0`, recomputing the weight posterior
+   `q(w_A)` after each addition (OMP-like).
+2. **Dictionary** — batch MAP proposal `D′_t` (Eq. 19), then
+   `D ← (1−ρ_t)D + ρ_t D′_t` (with optional column normalisation,
+   thesis §3.2.4.2).
+3. **`q(π_k)`** — SVI natural-gradient blend (Eq. 20–21).
+
+with `ρ_t = (t0+t)^{-κ}` (defaults `t0=10, κ=0.75`).
+
+Notes and deliberate generalisations (see the `bpfa_em/model.py`
+docstring for derivations):
+
+- **Masked observations** (thesis Eq. 3.1 subsampling operator `Φ`):
+  all inner products are over observed patch entries only; the
+  dictionary proposal becomes row-wise. Fully observed patches
+  reduce exactly to Sertoglu's equations.
+- Precisions `γ_d, γ_w, γ_ε` are fixed by default (Sertoglu fixes
+  `σ²` externally); `update_precisions=True` adds complete-data
+  M-step estimates blended by `ρ_t`.
+- Data are internally scaled by their observed RMS, so `sigma` and
+  the precisions are dimensionless (in RMS units). The learned
+  `dictionary_` is in scaled units; reconstructions are returned in
+  the input's units.
 
 ## Using the package
 
-### Improved sampler (recommended)
+### Images (TIFF, PNG, JPEG, …) and arrays
 
 ```python
-import sys
-sys.path.insert(0, "BPFA-python")   # or set PYTHONPATH=BPFA-python
-
 import numpy as np
-import bpfa_fast
+from bpfa_em import BPFAEM, load_image, reconstruct
 
-rec = bpfa_fast.bpfa(
-    Y,                 # (n1, n2) image or (n1, n2, n_band) cube
-    mask,              # None (every finite entry observed), (n1, n2), or (n1, n2, n_band)
-    patch_size=2,
-    n_iter=100,
-    K=64,
-    step=1,
-    use_gp=True,       # enable the spectral GP prior (default False: non-GP BPFA)
-    omega=10.0,        # spectral GP length-scale, in channels (only used with use_gp=True)
-    rng=np.random.default_rng(0),
-    device="gpu",      # "cpu" (default) or "gpu" (Intel XPU, sparse float32 only)
-    return_losses=True,
-)
+image = load_image("micrograph.tiff")          # (H, W) or (H, W, C)
+rng = np.random.default_rng(0)
+mask = rng.random(image.shape[:2]) < 0.25      # spatial mask, True = observed
+
+result = reconstruct(image, mask, K=128, patch_size=8,
+                     batch_size=512, n_epochs=2, seed=0)
+rec = result.reconstruction                    # same shape/units as image
+print(result.model.pi_mean_)                   # learned atom-use probabilities
 ```
 
-Key arguments:
-
-- `mask=None` treats every finite entry as observed (zeros included).
-  For already-sparse SEM-EDS cubes pass an explicit finite-and-non-zero
-  mask instead. A 2-D mask applies the same spatial pattern to all
-  bands; a 3-D mask is per-voxel.
-- `omega` is the GP spectral length-scale **in channel units** (only
-  used with `use_gp=True`). The
-  library default (1.0) is fine for single-band images. For EDS cubes,
-  values around 5–25 channels (peak-width scale) decorrelate the element
-  maps; the historic default `omega = n_band` (1024) over-smooths spectra
-  and leaks signal across elements (see the ω sweep below).
-- `learn_dictionary=False, dictionary_A=A` freezes a supplied dictionary
-  and only infers codes/hyperparameters — this is how electron-trained
-  dictionaries are transferred to EDS data. `return_dictionary=True`
-  returns the learned `A`.
-- The low-memory sparse path is the default: patch matrices are stored
-  only on their observed support, so large cubes that previously needed
-  >25 GB of dense `(P × N)` arrays now reconstruct in a few GB.
-
-The same API is available at sampler level via `bpfa_fast.bpfa_gp(...)`,
-which also accepts `fixed_A=...` and `device="gpu"`.
-
-### Reference implementation (`BPFA-dep`, package `bpfa`)
+### EDS cubes (`.h5oina`)
 
 ```python
-import sys
-sys.path.insert(0, "BPFA-dep")
-from bpfa import bpfa, bpfa_gp, vectorize_patch, inpainting_output
+from bpfa_em import load_h5oina, BPFAEM
 
-rec = bpfa(Y, mask, patch_size=2, n_iter=100, K=128,
-           rng=np.random.default_rng(0), low_memory=True)
-# bpfa_gp(..., method="dense" | "sparse")  — dense kept as reference
-# vectorize_patch(..., sparse=True)        — support-only patch matrix
+# Only the C/O/Si/Al energy windows are read (the full 1024-channel
+# cube is never materialised). Files with only Window Integral maps
+# (no Spectrum dataset) load those maps as channels instead.
+cube = load_h5oina("map.h5oina", elements=["C", "O", "Si", "Al"])
+print(cube.shape, cube.energies_kev)
+
+model = BPFAEM(K=128, patch_size=4, batch_size=512, n_epochs=2, seed=0)
+result = model.fit_reconstruct(cube.data)      # mask=None: all counts observed
+maps = cube.integrate_maps(["C", "O", "Si", "Al"])  # original element maps
 ```
 
-### Online BPFA-EM (`BPFA-EM/`, package `bpfa_em`)
+To reconstruct a subsampled acquisition pass a mask — a `(Y, X)` spatial
+mask (same pixels in every channel) or a full `(Y, X, E)` boolean mask.
+Note `mask=None` treats zeros as measured values; for already-sparse
+cubes where only non-zero voxels were measured, pass
+`mask=np.isfinite(data) & (data != 0)` explicitly. The in-file electron
+image is available via `load_h5oina_electron_image(path)`.
 
-Deterministic mini-batch EM (no Gibbs sampling): selective-E-step
-sparse coding plus `rho_t`-blended dictionary / `q(pi)` updates,
-for masked images and EDS cubes, with streaming `partial_fit`:
+### Streaming / online use
+
+```python
+model = BPFAEM(K=64, patch_size=8, batch_size=256, seed=0)
+for patches, patch_mask in incoming_batches():     # (B, n) arrays
+    model.partial_fit(patches, patch_mask, n_total_patches=total)
+codes = model.sparse_code(patches, patch_mask)     # coding only, no learning
+```
+
+### CLI
 
 ```bash
-uv pip install -e BPFA-EM   # or: cd BPFA-EM && pip install -e .
-bpfa-em info "map.h5oina"
-bpfa-em reconstruct image.tiff --mask-frac 0.25 --output rec.npy
-bpfa-em reconstruct "map.h5oina" --elements C O Si Al --mask-frac 0.3 --output rec.npz
-# Sparse-sampling sweep (2/5/10/20/30% observed) with Original/Sparse/Reconstruction
-# figure + PSNR/SSIM; for .h5oina also window integrals + electron image panel
-bpfa-em sparse-compare image.tiff --output figures/image_sparse.png
-bpfa-em sparse-compare "map.h5oina" --elements C O Si Al --crop 256
+bpfa-em info map.h5oina
+bpfa-em extract map.h5oina --elements C O Si Al --output cube.npz
+bpfa-em reconstruct micrograph.tiff --mask-frac 0.25 \
+    --patch-size 8 --K 128 --epochs 2 --batch-size 512 --output rec.npy
+bpfa-em reconstruct "map.h5oina" --elements C O Si Al \
+    --mask-frac 0.3 --output rec.npz
 ```
 
-### `.h5oina` driver (recommended)
+### Sparse-sampling comparison figure
 
-End-to-end pipeline: read a raw `.h5oina` file (EDS cube + electron image),
-optionally subsample with a random mask, optionally train the dictionary
-on the in-file electron image, reconstruct, integrate the selected
-element peaks, and write an Original / Sparse sample / Reconstruction
-comparison figure (plus `*_maps.npz` and `*_summary.json`):
+`sparse-compare` runs the full sweep at **2%, 5%, 10%, 20% and 30%
+observed** pixels — a fresh BPFA-EM trained on each sparse sample alone —
+and writes a PSNR/SSIM-annotated figure plus a summary JSON
+(`--save-arrays` additionally saves the maps as `.npz`):
 
 ```bash
-# Electron-trained dictionary, 30% count mask, GPU
-uv sync --extra gpu
-.venv/bin/python BPFA-python/h5oina_reconstruct.py \
-    "h5oina/EmilysGarnet/EmilysGarnet Emily's  Garnet 2kV  Map Data 2.h5oina" \
-    --elements C O Si Al --train-electron --mask-frac 0.3 --device gpu
+# Any image: rows = fractions, columns = Original | Sparse | Reconstruction
+bpfa-em sparse-compare micrograph.tiff --output figures/micrograph_sparse.png
 
-# Dictionary learned from the EDS cube itself, no mask, CPU
-.venv/bin/python BPFA-python/h5oina_reconstruct.py \
-    "h5oina/EmilysGarnet/EmilysGarnet Emily's  Garnet 10kv 3 Map Data 9.h5oina" \
-    --elements C O Si Al --iter 20
+# EDS cube: electron-image banner, then per element Original and, per
+# fraction, Sparse sample + Reconstruction window integrals with PSNR/SSIM
+bpfa-em sparse-compare "map.h5oina" --elements C O Si Al \
+    --output figures/map_sparse.png
+bpfa-em sparse-compare "map.h5oina" --elements C O Si Al --crop 256   # quick test
 ```
 
-Useful options: `--mask-mode spatial` (subsample pixels instead of nonzero
-voxels; `spatial-independent` uses an independent pixel mask per channel),
-`--omega` (spectral GP length-scale in channels, joint mode),
-`--dict-max-patches` / `--patch-batch` (patch subset size for dictionary
-learning / inference batch size in spatial joint mode — large masks run in
-bounded memory via patch batching, channels are never split),
-`--device gpu`, `--crop N` (top-left square crop for quick tests), and
-`--output PATH` for the figure. Run with `--help` for the full list.
+Fractions here are *observed* fractions (as with `--mask-frac`).
+`--mask-mode spatial|spatial-independent|voxel` (default `spatial`),
+`--fractions`, `--elements/--half-width/--crop/--slice`, and the usual
+BPFA-EM options (`--patch-size/--step/--K/--epochs/--batch-size/--sigma/
+--max-atoms/--seed`) are available; EDS defaults differ (patch 4,
+step 2, sigma 0.5, max-atoms 12). The same sweep is available
+programmatically as `bpfa_em.run_sparse_sampling_sweep(...)` with
+`bpfa_em.psnr` / `bpfa_em.ssim` / `bpfa_em.make_random_mask`, and as the
+standalone script `BPFA-EM/examples/sparse_sampling_comparison.py`.
 
-### SEM-EDS driver
+## Parameters (thesis §3.1.2 names in brackets)
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `K` | 128 | dictionary size (upper bound; beta process prunes) |
+| `patch_size` [B⃗] | 8 | spatial patch `(ph, pw)`; spans all channels |
+| `batch_size` [Nbatch] | 512 | patches per mini-batch `\|C_t\|` |
+| `n_epochs` [Nepoch] | 2 | passes over all patches in `fit` |
+| `alpha` [β] | 1.0 | beta-process concentration |
+| `gamma` / `pi0` | 1.0 / γ/K | expected active atoms per patch / initial sparsity fraction |
+| `sigma`, `gamma_w`, `gamma_d` | 0.1, 0.1, 1.0 | noise std / weight & dictionary precisions (scaled units) |
+| `schedule`, `rho0`, `t0`, `kappa` | power, —, 10, 0.75 | `ρ_t` (or constant `rho0`) |
+| `step` | 1 | patch-origin stride (≤ patch size) |
+| `max_atoms` [L] | None | support-size cap |
+| `sampling` | permutation | epoch batch order (or `random` with replacement) |
+| `normalize_dictionary` | True | unit-norm columns after each update |
+
+Wells' optimised reconstructions used e.g. `K≈56–75`, `B0=8–10`,
+`Nbatch,DL=50–90`, `ρ0≈0.99`, `Nepoch=2`, `π0=0.02` (Table 3.1) on
+serial Python; Sertoglu used `K=256`, `|C_t|=1000`, 300 iterations,
+`t0=10`, `κ=0.75` on 8×8 patches. Tune `K`, patch size and
+`batch_size` to the data (thesis §3.4). Data are scaled internally by
+their observed RMS, so `sigma`/precisions are in RMS units;
+reconstructions are returned in the input's units.
+
+## Tests and examples
+
+The tracked test suite lives in `BPFA-EM/tests/` (34 tests). Run it with
+the `dev` extra installed (the `images` extra too, for the figure/PNG/
+TIFF tests; optional-dependency tests skip cleanly when Pillow/tifffile/
+scikit-image are absent):
 
 ```bash
-# Basic reconstruction (mask inferred from non-zero entries)
-.venv/bin/python BPFA-python/SEM-EDS.py "path/to/input.hspy" \
-    --output "path/to/input_bpfa.hspy" --overwrite
-
-# Electron-guided: learn the spatial dictionary from the associated
-# electron image, then reconstruct the EDS cube with it fixed
-.venv/bin/python BPFA-python/SEM-EDS.py "h5py/EmilysGarnet/... Map Data 2.hspy" \
-    --electron-image "h5py/EmilysGarnet/... Map Data 2_electron.hspy" \
-    --fast --patch-size 2 --K 128 --electron-iter 30 --eds-iter 20 \
-    --output "h5py/EmilysGarnet/reconstruction/output_bpfa.hspy" --overwrite
+cd BPFA-EM
+pip install -e '.[images,dev]'
+python -m pytest tests/ -q          # full suite (34 passed)
+python -m pytest tests/test_sparse_compare.py -q   # one file
+python -m pytest tests/ -k ssim -q                 # subset by keyword
+# or, with this repository's pre-existing root venv:
+../.venv/bin/python -m pytest tests/ -q
 ```
 
-(`--fast` selects the `bpfa_fast` CPU sampler in `SEM-EDS.py`; use
-`h5oina_reconstruct.py --device gpu` for the GPU pipelines.)
+| File | Tests | Covers |
+|---|---|---|
+| `test_patches.py` | 3 | Patch origins (incl. appended last origin), unwrap→fold round-trip, grid/step validation |
+| `test_sparse_coding.py` | 4 | Selective E-step vs brute-force Eq. 12 evaluation (first picks, batch vs single patch, empty patch/support cap), dictionary proposal vs Eq. 15 for full masks |
+| `test_model.py` | 6 | Image/cube inpainting beats masked baseline, streaming `partial_fit`, constant schedule/`pi0`, precision updates, parameter validation |
+| `test_io.py` | 3 | `.npy`/`.npz` loading, PNG and (16-bit) TIFF round-trips |
+| `test_h5oina.py` | 6 | Synthetic `.h5oina` files: header info, element/channel extraction, crops, Spectrum-required guard, electron image, Window-Integral-only files |
+| `test_sparse_compare.py` | 9 | PSNR/SSIM (incl. cross-check vs scikit-image when available), exact spatial masks, sweep shapes/sparse samples, electron cropping, CLI figure+JSON for an image and for an EDS cube |
+| `test_cli.py` | 3 | top-level `--help`, `info`/`reconstruct` on an image, `extract` on a `.h5oina` |
 
-### Helper scripts
+Examples (no external data needed):
 
 ```bash
-# Random boolean mask (sparsity = fraction of True / observed entries)
-.venv/bin/python BPFA-python/generate_random_mask.py --size 768 1024 1024 \
-    --sparsity 0.05 --seed 0 --output mask.npy
-
+python examples/demo.py                          # synthetic image + EDS-like cube; prints masked→reconstructed PSNR
+python examples/sparse_sampling_comparison.py --help
 ```
 
-## Comparisons and self-checks
+There are no other tracked test suites: the former `BPFA-dep` tests and
+`experiments/selftest.py` were removed together with the old sampler
+packages (see History above).
 
-```bash
-# Numerical self-checks of the optimised sampler (block algebra, shapes, PSNR)
-.venv/bin/python experiments/selftest.py
+## Limitations
 
-# Any 2-D grayscale/colour image (TIFF/PNG/JPEG/NPY/HSPY) with random masks
-# (2/5/10/20/30% observed -> comparison figure)
-.venv/bin/python BPFA-python/2d_bpfa_comparison.py \
-    --input path/to/image.tiff --iter 20 --step 4 --K 64 --patch-size 8 --seed 0
-# (the electron-image .hspy default input works unchanged; see --help)
-```
+- CPU/NumPy only (no GPU backend); sparse coding loops over mini-batches
+  in Python, so large images/cubes are slow — increase `step` or reduce
+  `K`/epochs for quick tests, and use element windows rather than full
+  EDS cubes.
+- `.hspy` files are not read (extract to `.npy` first, or use HyperSpy
+  and pass the array/mask directly); `.h5oina` Spectrum must be
+  `(n_pixels, n_channels)`.
+- Patches always span all channels (joint spectral-spatial model); there
+  is no spectral GP prior (cf. the `omega` option of the former
+  Gibbs-sampler implementation).
 
-Ablation / convergence experiments (each writes JSON summaries):
+## References
 
-```bash
-# Spectral GP length-scale sweep over the joint model (one run per omega)
-for om in 1024 100 25 10 5; do
-  .venv/bin/python BPFA-python/h5oina_reconstruct.py INPUT.h5oina \
-      --elements C O Si Al --omega $om --output figures/omega_$om.png
-done
-
-# Dwell-time sampling (Poisson thinning of counts in every energy channel
-# at several dwell fractions, rather than a spatial mask; add --window-only
-# to restrict to the element windows), with BPFA reconstruction per fraction
-# and per-panel PSNR vs the original maps in the figure
-.venv/bin/python experiments/dwell_time_sampling.py INPUT.h5oina \
-    --elements C O Si Al --dwell-fractions 0.02 0.05 0.10 0.20 0.30
-
-# Convergence check: compare reconstructions at increasing iteration counts
-# (training loss plateaus much later than held-out error; see figure below)
-.venv/bin/python BPFA-python/h5oina_reconstruct.py INPUT.h5oina \
-    --elements C O Si Al --iter 20 --output figures/iter20.png
-.venv/bin/python BPFA-python/h5oina_reconstruct.py INPUT.h5oina \
-    --elements C O Si Al --iter 100 --output figures/iter100.png
-```
-
+- Sertoglu & Paisley, *Scalable Bayesian nonparametric dictionary
+  learning*, EUSIPCO 2015.
+- Wells, *Computational Methods for Real-Time Subsampled STEM*, PhD
+  thesis, Univ. of Liverpool, 2024, Ch. 3.
+- Paisley & Carin, *Nonparametric factor analysis with beta process
+  priors*, ICML 2009.
+- Original MATLAB BPFA: <https://github.com/etienne-monier/BPFA>

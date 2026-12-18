@@ -731,7 +731,7 @@ def add_sparse_compare_args(p: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sparse_sampling_comparison",
-        description="BPFA-EM sparse-sampling sweep (2/5/10/20/30% observed) "
+        description="BPFA-EM sparse-sampling sweep (2/5/10/20/30%% observed) "
                     "for an image or a .h5oina EDS cube, with PSNR/SSIM figure.",
     )
     add_sparse_compare_args(parser)

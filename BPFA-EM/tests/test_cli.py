@@ -1,7 +1,19 @@
 import numpy as np
+import pytest
 
 from bpfa_em.cli import main
 from test_h5oina import make_h5oina
+
+
+def test_cli_top_level_help(capsys):
+    # Regression: a bare '%' in a subparser help string crashed
+    # argparse help formatting with ValueError.
+    with pytest.raises(SystemExit) as excinfo:
+        main(["--help"])
+    assert excinfo.value.code == 0
+    text = capsys.readouterr().out
+    assert "sparse-compare" in text
+    assert "30%" in text
 
 
 def test_cli_info_and_reconstruct_image(tmp_path, capsys):

@@ -111,7 +111,7 @@ def main(argv=None) -> int:
 
     p_sparse = sub.add_parser(
         "sparse-compare",
-        help="sweep observed fractions (default 2/5/10/20/30%), reconstruct each, "
+        help="sweep observed fractions (default 2/5/10/20/30%%), reconstruct each, "
              "and write an Original/Sparse/Reconstruction figure with PSNR+SSIM",
     )
     add_sparse_compare_args(p_sparse)
