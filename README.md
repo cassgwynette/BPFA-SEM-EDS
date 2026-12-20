@@ -27,7 +27,10 @@ streaming, patch batch by patch batch, with `partial_fit`.
 > reference them no longer apply to a fresh clone. The root
 > `pyproject.toml`/`uv.lock` are likewise retained from that earlier
 > workspace (HyperSpy / PyTorch-XPU environment for the removed GPU
-> sampler); `bpfa_em` does not need them — see Installation below.
+> sampler) and double as the uv **workspace root** that includes
+> `BPFA-EM/` as a member, so `uv sync` works from the repo root as
+> well as inside `BPFA-EM/`; pip installs don't need them — see
+> Installation below.
 
 ## Repository layout (tracked files)
 
@@ -43,11 +46,57 @@ streaming, patch batch by patch batch, with `partial_fit`.
 | `BPFA-EM/tests/` | pytest suite, 34 tests (see Tests below); synthetic `.h5oina` writer included, no real data files needed |
 | `BPFA-EM/pyproject.toml` | Package metadata: core deps `numpy`, `scipy`, `h5py`; extras `images` (Pillow, tifffile, matplotlib) and `dev` (pytest); `bpfa-em` entry point |
 | `README.md` (this file) | The repository's only README: package documentation — algorithm, installation, usage, parameters, tests, limitations, references |
-| `pyproject.toml`, `uv.lock` | Legacy root workspace environment (not required for `bpfa_em`) |
+| `pyproject.toml`, `uv.lock`, `src/compressed_imaging/` | uv workspace root: legacy HyperSpy/PyTorch-XPU environment plus the `bpfa-em` workspace member from `BPFA-EM/` (the `src/compressed_imaging/` stub is a leftover `uv init` scaffold that must stay tracked so the root distribution builds; pip users don't need any of this) |
 
 ## Installation
 
-Requires Python ≥ 3.10. From the `BPFA-EM/` directory:
+Requires Python ≥ 3.10 (`uv sync` at the repo root uses ≥ 3.12).
+
+### With uv (recommended)
+
+This repository is a uv workspace: the root `pyproject.toml` declares
+`BPFA-EM/` as a member and depends on it, so uv works from both the
+repo root and inside `BPFA-EM/` (sharing the root `.venv`/`uv.lock`):
+
+```bash
+# Full environment, from the repo root: bpfa_em + the legacy
+# HyperSpy/PyTorch-XPU deps + pytest (the root `dev` group).
+uv sync
+uv run bpfa-em --help
+uv run python -c "from bpfa_em import BPFAEM; print('ok')"
+
+# …or lightweight (bpfa-em only, plus extras), from BPFA-EM/ —
+# this writes the workspace environment to ../.venv:
+cd BPFA-EM
+uv sync --extra images --extra dev
+uv run bpfa-em --help
+```
+
+`uv sync` re-syncs the shared workspace environment to the subset you
+asked for last (root sync = everything; member sync = member deps
+only), so if the HyperSpy environment "disappears" after a member
+sync, just re-run `uv sync` at the repo root.
+
+The pip-style uv variant (own `.venv` inside `BPFA-EM/`, mirroring the
+pip instructions below):
+
+```bash
+cd BPFA-EM
+uv venv                          # uv pip needs an existing venv first
+uv pip install -e '.[images,dev]'
+.venv/bin/bpfa-em --help
+```
+
+> Note: `compressed_imaging` (in `src/`) is **not** this package — it
+> is the leftover `uv init` stub of the legacy root project, kept only
+> so the root distribution builds. Nothing in `bpfa_em` imports it.
+> (It used to be untracked, which made `uv sync` at the repo root fail
+> on fresh clones with "Expected a Python module at:
+> src/compressed_imaging/__init__.py" — it is tracked now.)
+
+### With pip
+
+From the `BPFA-EM/` directory:
 
 ```bash
 cd BPFA-EM
@@ -57,11 +106,12 @@ python -m pip install -e '.[dev]'     # + pytest   (combine extras as '.[images,
 bpfa-em --help
 ```
 
-If this repository's existing root `.venv` (which has heavier deps such
-as HyperSpy) is available, it can be used directly without reinstalling:
-`../.venv/bin/python -m pytest tests/` from `BPFA-EM/`, and the example
-scripts run with that interpreter (the test suite adds the package to
-`sys.path` itself; `examples/sparse_sampling_comparison.py` does too).
+If this repository's root `.venv` (created by `uv sync` at the root,
+with heavier deps such as HyperSpy) is available, it can be used
+directly without reinstalling: `../.venv/bin/python -m pytest tests/`
+from `BPFA-EM/`, and the example scripts run with that interpreter
+(the test suite adds the package to `sys.path` itself;
+`examples/sparse_sampling_comparison.py` does too).
 
 ## Algorithm
 
@@ -215,6 +265,9 @@ TIFF tests; optional-dependency tests skip cleanly when Pillow/tifffile/
 scikit-image are absent):
 
 ```bash
+uv run pytest BPFA-EM/tests -q      # repo root, after `uv sync` (full env)
+cd BPFA-EM && uv run pytest -q      # same workspace env, from BPFA-EM/
+
 cd BPFA-EM
 pip install -e '.[images,dev]'
 python -m pytest tests/ -q          # full suite (34 passed)
