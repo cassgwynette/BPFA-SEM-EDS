@@ -11,13 +11,7 @@ import argparse
 from pathlib import Path
 
 import numpy as np
-
-from bpfa_em import BPFAEM
-
-
-def psnr(ref, est):
-    mse = float(np.mean((np.asarray(ref, float) - np.asarray(est, float)) ** 2))
-    return 20 * np.log10(float(np.ptp(ref)) or 1.0) - 10 * np.log10(mse)
+from bpfa_em import BPFAEM, psnr
 
 
 def main():

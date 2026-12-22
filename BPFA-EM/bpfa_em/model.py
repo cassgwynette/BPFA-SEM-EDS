@@ -114,7 +114,15 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.special import digamma
 
-from .patches import PatchGrid, _as_int, as_cube, as_mask, fold_patches, unwrap_batch
+from .patches import (
+    PatchGrid,
+    _as_int,
+    _as_patch_size,
+    as_cube,
+    as_mask,
+    fold_patches,
+    unwrap_batch,
+)
 
 __all__ = [
     "BPFAEM",
@@ -342,7 +350,7 @@ def _dictionary_proposal(X, M, codes: SparseCodeResult, prior_scale: float):
     Rows sharing the same observation pattern over the batch share
     one ``K x K`` system; with a full mask there is a single system.
     """
-    B, n = X.shape
+    n = X.shape[1]
     K = codes.weights.shape[1]
     # Numerator: sum_i x_i mu_i^T Z_i  (weights are 0 off-support).
     Num = np.where(M, X, 0.0).T @ codes.weights  # (n, K)
@@ -372,7 +380,7 @@ class BPFAEMResult:
     """Result of :meth:`BPFAEM.fit_reconstruct` / :func:`reconstruct`."""
 
     reconstruction: np.ndarray  # same shape as the input data, original units
-    model: "BPFAEM"
+    model: BPFAEM
     dictionary: np.ndarray  # (n, K) in internally-scaled units (see BPFAEM)
     data_scale: float
     history: list = field(default_factory=list)
@@ -569,7 +577,15 @@ class BPFAEM:
                 raise ValueError("dictionary entries must be finite.")
             self.dictionary_ = D.copy()
             self.data_scale_ = data_scale if data_scale is not None else 1.0
-            self._init_pi(pseudo=max(self.batch_size, 1))
+            # Honour an explicit pi_init_counts here too (the
+            # _ensure_state path below already does); previously the
+            # supplied-dictionary path always used batch_size.
+            pseudo = (
+                self.pi_init_counts
+                if self.pi_init_counts is not None
+                else self.batch_size
+            )
+            self._init_pi(pseudo=int(pseudo))
 
     # -- properties -------------------------------------------------------
     @property
@@ -782,7 +798,9 @@ class BPFAEM:
         ``X`` is in original units; returned weights/predictions are
         in internally-scaled units.  Requires an initialised model
         (call :meth:`partial_fit`/:meth:`fit` first, or pass
-        ``dictionary=`` to the constructor).
+        ``dictionary=`` to the constructor).  Non-finite entries are
+        treated as unobserved, as in :meth:`partial_fit`, even if
+        ``M`` marks them observed.
         """
         X_raw = np.asarray(X, dtype=np.float64)
         if X_raw.ndim != 2:
@@ -793,17 +811,35 @@ class BPFAEM:
                 "or pass dictionary= to the constructor."
             )
         M_raw = np.isfinite(X_raw) if M is None else np.asarray(M, dtype=bool)
+        if M_raw.shape != X_raw.shape:
+            raise ValueError(
+                f"mask shape {M_raw.shape} != X shape {X_raw.shape}."
+            )
         self._ensure_state(X_raw.shape[1])
         Xs = np.where(M_raw, X_raw, 0.0) / self.data_scale_
+        # Match partial_fit: non-finite entries are unobserved even
+        # when the caller's mask marks them observed (otherwise the
+        # low-level finite check in sparse_code_batch rejects them).
+        Ms = M_raw & np.isfinite(Xs)
         return sparse_code_batch(
-            Xs, M_raw, self.dictionary_, self.a_, self.b_,
+            Xs, Ms, self.dictionary_, self.a_, self.b_,
             gamma_w=self.gamma_w_, sigma2=self.sigma2_,
             max_atoms=self.max_atoms,
         )
 
     # -- image / cube level ---------------------------------------------------
     def _grid_for(self, data_shape, channels) -> PatchGrid:
-        if self._grid is not None and self._grid.shape == data_shape and self._grid.channels == channels:
+        # The cache key must include patch_size/step: those attributes
+        # are public and mutable, and keying only on shape/channels
+        # silently ignored post-fit changes to them (using the stale
+        # grid and its patch length instead of erroring / adapting).
+        if (
+            self._grid is not None
+            and self._grid.shape == data_shape
+            and self._grid.channels == channels
+            and self._grid.patch_size == _as_patch_size(self.patch_size)
+            and self._grid.step == _as_int(self.step, "step")
+        ):
             return self._grid
         grid = PatchGrid(shape=data_shape, channels=channels,
                          patch_size=self.patch_size, step=self.step)
@@ -812,6 +848,7 @@ class BPFAEM:
                 f"patch_len {grid.patch_len} for this data does not match "
                 f"dictionary rows {self.dictionary_.shape[0]}."
             )
+        self._grid = grid
         return grid
 
     def fit(self, data, mask=None):
@@ -826,7 +863,6 @@ class BPFAEM:
         data3 = np.where(np.isfinite(data3), data3, 0.0)
         grid = self._grid_for(data3.shape[:2], data3.shape[2])
         self._grid = grid
-        oy_all, ox_all = grid.all_origins()
         n_patches = grid.n_patches
         for epoch in range(1, self.n_epochs + 1):
             if self.sampling == "permutation":
@@ -857,6 +893,16 @@ class BPFAEM:
         if self.dictionary_ is None:
             self.fit(raw, mask)
             grid = self._grid
+            if self.dictionary_ is None:
+                # fit() ran zero epochs (n_epochs=0) so nothing was
+                # learned; say so instead of the generic
+                # "not initialised" error from sparse_code.
+                raise RuntimeError(
+                    "model has no dictionary to reconstruct with: no "
+                    "training has run (n_epochs=0 and nothing fitted). "
+                    "Train first (partial_fit/fit with n_epochs >= 1) "
+                    "or pass dictionary= to the constructor."
+                )
         oy_all, ox_all = grid.all_origins()
         acc_chunks = []
         for s in range(0, grid.n_patches, self.batch_size):
@@ -875,15 +921,6 @@ class BPFAEM:
         out[nz] = recon3[nz] / counts[nz, None]
         out *= self.data_scale_
         return out[:, :, 0] if was_2d else out
-
-    def sparse_code_batch_scaled(self, Xb, Mb) -> SparseCodeResult:
-        """Sparse-code already-scaled patches (internal helper)."""
-        self._ensure_state(Xb.shape[1])
-        return sparse_code_batch(
-            Xb, Mb, self.dictionary_, self.a_, self.b_,
-            gamma_w=self.gamma_w_, sigma2=self.sigma2_,
-            max_atoms=self.max_atoms,
-        )
 
     def fit_reconstruct(self, data, mask=None) -> BPFAEMResult:
         """Train (``n_epochs`` passes) and reconstruct; wraps both steps."""

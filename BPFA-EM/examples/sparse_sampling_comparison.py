@@ -1,7 +1,10 @@
 #!/usr/bin/env python
 """Sparse-sampling comparison with BPFA-EM (image or .h5oina EDS cube).
 
-Runs BPFA-EM at 2%, 5%, 10%, 20% and 30% observed pixels/voxels and
+Runs BPFA-EM at the requested observed mask fractions — plain
+fractions in (0, 1] via ``--fractions``/``--sparsities`` (e.g.
+``--fractions 0.02 0.03 0.05`` runs 2%, 3% and 5% observed
+pixels/voxels; default 0.02 0.05 0.10 0.20 0.30) — and
 writes a figure comparing Original | Sparse sample | Reconstruction,
 annotated with PSNR and SSIM.  For ``.h5oina`` files the cube is
 reconstructed first and then integrated over the requested element
@@ -10,6 +13,10 @@ windows; the figure also shows the in-file electron image.
     # Any image (TIFF/PNG/JPEG/...)
     python examples/sparse_sampling_comparison.py photo.tiff \\
         --output figures/photo_sparse.png
+
+    # Any image at explicit fractions (2%, 3% and 5% observed)
+    python examples/sparse_sampling_comparison.py photo.tiff \\
+        --fractions 0.02 0.03 0.05 --output figures/photo_sparse.png
 
     # EDS cube (quick cropped test)
     python examples/sparse_sampling_comparison.py "map.h5oina" \\

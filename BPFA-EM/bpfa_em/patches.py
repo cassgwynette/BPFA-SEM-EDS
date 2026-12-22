@@ -48,6 +48,11 @@ def patch_origins(n: int, patch_size: int, step: int) -> np.ndarray:
         raise ValueError(f"patch_size must be >= 1, got {patch_size}.")
     if step < 1:
         raise ValueError(f"step must be >= 1, got {step}.")
+    if step > patch_size:
+        raise ValueError(
+            f"step ({step}) must be <= patch_size ({patch_size}) so that "
+            "every position is covered by at least one patch."
+        )
     if n < 1:
         raise ValueError(f"n must be >= 1, got {n}.")
     if patch_size > n:
@@ -192,6 +197,10 @@ def unwrap_batch(
     indices = np.asarray(indices)
     if indices.ndim != 1:
         raise ValueError(f"indices must be 1-D, got shape {indices.shape}.")
+    if indices.dtype.kind not in "iu":
+        raise ValueError(
+            f"indices must have an integer dtype, got {indices.dtype}."
+        )
     if indices.size and (indices.min() < 0 or indices.max() >= grid.n_patches):
         raise ValueError(
             f"patch indices out of range [0, {grid.n_patches})."
@@ -255,25 +264,93 @@ def fold_patches(
         )
     if oy.shape != (predictions.shape[0],) or ox.shape != oy.shape:
         raise ValueError("oy/ox must be 1-D with one origin per prediction row.")
+    if oy.dtype.kind not in "iu" or ox.dtype.kind not in "iu":
+        raise ValueError(
+            f"oy/ox must have integer dtypes, got {oy.dtype} / {ox.dtype}."
+        )
     h, w = grid.shape
     channels = grid.channels
     ph, pw = grid.patch_size
+    # Origins must place the whole patch inside the grid; otherwise
+    # flat indices below silently wrap into other rows.
+    if oy.size and (
+        oy.min() < 0 or oy.max() > h - ph or ox.min() < 0 or ox.max() > w - pw
+    ):
+        raise ValueError(
+            f"patch origins out of range for grid shape {(h, w)} with "
+            f"patch_size {(ph, pw)}: need 0 <= oy <= {h - ph} and "
+            f"0 <= ox <= {w - pw} (got oy in "
+            f"[{int(oy.min())}, {int(oy.max())}], ox in "
+            f"[{int(ox.min())}, {int(ox.max())}])."
+        )
     acc = np.zeros((h * w, channels), dtype=np.float64)
     counts = np.zeros(h * w, dtype=np.int64)
     pred3 = predictions.reshape(-1, ph, pw, channels)
     for di in range(ph):
         for dj in range(pw):
             flat = (oy + di) * w + (ox + dj)
-            vals = pred3[:, di, dj, :]
-            for c in range(channels):
-                acc[:, c] += np.bincount(
-                    flat, weights=vals[:, c], minlength=h * w
-                )
+            np.add.at(acc, flat, pred3[:, di, dj, :])
             counts += np.bincount(flat, minlength=h * w)
     recon = np.zeros_like(acc)
     nz = counts > 0
     recon[nz] = acc[nz] / counts[nz, None]
     return recon.reshape(h, w, channels), counts.reshape(h, w)
+
+
+def crop_box(crop, ny: int, nx: int) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Validate a crop spec and return ``((y0, y1), (x0, x1))`` for a ``(ny, nx)`` image.
+
+    ``crop`` is ``None`` (whole image), an ``int`` square top-left
+    size, or ``((y0, y1), (x0, x1))``.  Starts must be ``>= 0`` and
+    stops must exceed starts; stops beyond the image are clipped to
+    the image extent (so an oversized crop yields the whole image),
+    while a start at/beyond the edge — an empty crop — is an error.
+    Negative sizes/stops are errors, never silently reinterpreted
+    as Python negative-index slices.  All loaders and CLI paths share
+    this validation so a crop means the same thing everywhere.
+    """
+    ny = _as_int(ny, "ny")
+    nx = _as_int(nx, "nx")
+    if ny < 1 or nx < 1:
+        raise ValueError(f"image shape entries must be >= 1, got {(ny, nx)}.")
+    if crop is None:
+        return (0, ny), (0, nx)
+    if isinstance(crop, (int, np.integer)):
+        try:
+            n = _as_int(crop, "crop")  # also rejects bool
+        except TypeError as exc:
+            raise ValueError(
+                "crop must be None, an int size, or ((y0, y1), (x0, x1)); got bool."
+            ) from exc
+        if n < 1:
+            raise ValueError(f"crop size must be >= 1, got {n}.")
+        return (0, min(n, ny)), (0, min(n, nx))
+    try:
+        (y0, y1), (x0, x1) = crop
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"crop must be None, an int size, or ((y0, y1), (x0, x1)); got {crop!r}."
+        ) from exc
+    try:
+        y0, y1, x0, x1 = (
+            _as_int(y0, "crop y0"), _as_int(y1, "crop y1"),
+            _as_int(x0, "crop x0"), _as_int(x1, "crop x1"),
+        )
+    except TypeError as exc:
+        raise ValueError(
+            f"crop bounds must be integers, got {crop!r}."
+        ) from exc
+    if y0 < 0 or x0 < 0:
+        raise ValueError(f"crop starts must be >= 0, got ((y0={y0}, y1={y1}), (x0={x0}, x1={x1})).")
+    if y1 <= y0 or x1 <= x0:
+        raise ValueError(f"crop stops must exceed starts, got ((y0={y0}, y1={y1}), (x0={x0}, x1={x1})).")
+    y1c, x1c = min(y1, ny), min(x1, nx)
+    if y0 >= y1c or x0 >= x1c:
+        raise ValueError(
+            f"crop ((y0={y0}, y1={y1}), (x0={x0}, x1={x1})) starts outside "
+            f"image shape {(ny, nx)} (empty crop)."
+        )
+    return (y0, y1c), (x0, x1c)
 
 
 def as_cube(data) -> tuple[np.ndarray, bool]:
@@ -315,6 +392,7 @@ __all__ = [
     "PatchGrid",
     "as_cube",
     "as_mask",
+    "crop_box",
     "fold_patches",
     "patch_origins",
     "unwrap_batch",

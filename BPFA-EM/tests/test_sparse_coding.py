@@ -1,9 +1,8 @@
 """Sparse coding checked against a direct dense evaluation of Eq. 12 /
 Sertoglu Algorithm 1 (independent code path using slogdet/inv)."""
 import numpy as np
-from scipy.special import digamma
-
 from bpfa_em.model import _dictionary_proposal, sparse_code_batch
+from scipy.special import digamma
 
 
 def _brute_scores(x_o, D_o, A, mu_A, Sigma_A, a, b, gamma_w, sigma2):

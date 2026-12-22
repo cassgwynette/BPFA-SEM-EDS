@@ -7,9 +7,8 @@ SEM-EDS garnet work (subset of the table used by
 
 from __future__ import annotations
 
+import math
 import re
-
-import numpy as np
 
 K_ALPHA_KEV = {
     "B": 0.183, "C": 0.277, "N": 0.392, "O": 0.525, "F": 0.677,
@@ -97,7 +96,10 @@ def channel_windows(
     """Global spectrum channel indices per element, ``±half_width_kev``.
 
     Returns ``{symbol: [channel, ...]}`` (channel ``c`` covers
-    ``[start + c*width, start + (c+1)*width)`` keV).
+    ``[start + c*width, start + (c+1)*width)`` keV).  If several tokens
+    name the same element (e.g. ``"Fe:K"`` and ``"Fe:L"``), their
+    windows are unioned under the single symbol key rather than the
+    later token overwriting the earlier one.
     """
     if width_kev <= 0 or n_channels < 1:
         raise ValueError("width_kev must be > 0 and n_channels >= 1.")
@@ -107,8 +109,14 @@ def channel_windows(
     for token in tokens:
         symbol, family = parse_element_token(token)
         energy, _fam = element_energy(symbol, family)
-        lo = int(np.floor((energy - half_width_kev - start_kev) / width_kev))
-        hi = int(np.floor((energy + half_width_kev - start_kev) / width_kev)) + 1
+        # Channels intersecting [energy-half, energy+half]: channel c
+        # covers [start+c*width, start+(c+1)*width), so the last
+        # included channel starts strictly below the upper edge.
+        # The 1e-9 snap stops float representation error from pulling
+        # in the channel that starts exactly at the upper edge (or
+        # dropping the one starting exactly at the lower edge).
+        lo = math.floor((energy - half_width_kev - start_kev) / width_kev + 1e-9)
+        hi = math.ceil((energy + half_width_kev - start_kev) / width_kev - 1e-9)
         lo = max(lo, 0)
         hi = min(hi, n_channels)
         if hi <= lo:
@@ -117,7 +125,9 @@ def channel_windows(
                 f"(calibration start={start_kev} keV width={width_kev} keV, "
                 f"n_channels={n_channels})."
             )
-        windows[symbol] = list(range(lo, hi))
+        # Union with any earlier token for the same symbol (e.g. the
+        # other line family) instead of overwriting it.
+        windows[symbol] = sorted(set(windows.get(symbol, [])) | set(range(lo, hi)))
     return windows
 
 

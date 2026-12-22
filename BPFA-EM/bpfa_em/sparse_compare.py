@@ -16,13 +16,16 @@ writes a comparison figure:
   Reconstruction, each reconstruction annotated with that element map's
   PSNR and SSIM.
 
-Here "fraction"/"sparsity" always means the fraction *observed*
-(``0.02`` = 2% of pixels sampled), matching ``bpfa-em reconstruct
---mask-frac`` and ``generate_random_mask`` in this repository.  A fresh
-BPFA-EM model is trained from each sparse sample alone, so the comparison
-is fair across fractions.  PSNR/SSIM use only NumPy/SciPy (no
-scikit-image dependency); matplotlib is needed only for the figure
-(the ``images`` extra).
+Here "fraction"/"sparsity" always means the fraction *observed*,
+given as a plain fraction in ``(0, 1]`` (``0.02`` = 2% of pixels
+sampled, ``0.1`` = 10%): on the command line
+(``--fractions``/``--sparsities`` here and in
+``examples/sparse_sampling_comparison.py``), in the programmatic
+:func:`run_sparse_sampling_sweep`, and in ``bpfa-em reconstruct
+--mask-frac``.  A fresh BPFA-EM model is trained from each
+sparse sample alone, so the comparison is fair across fractions.
+PSNR/SSIM use only NumPy/SciPy (no scikit-image dependency);
+matplotlib is needed only for the figure (the ``images`` extra).
 
 Examples
 --------
@@ -33,7 +36,8 @@ Examples
     bpfa-em sparse-compare "map.h5oina" --elements C O Si Al \\
         --crop 256 --output figures/map_sparse.png
 
-    # Same via the standalone script (from the BPFA-EM folder)
+    # Same via the standalone script (from the BPFA-EM folder);
+    # --fractions takes fractions in (0, 1]: 0.05 0.3 = 5% and 30% observed
     python examples/sparse_sampling_comparison.py image.png --fractions 0.05 0.3
 """
 
@@ -56,6 +60,7 @@ from .elements import (
 )
 from .io import h5oina_info, load_h5oina, load_h5oina_electron_image, load_image
 from .model import BPFAEM
+from .patches import crop_box
 
 __all__ = [
     "DEFAULT_FRACTIONS",
@@ -164,7 +169,7 @@ def ssim(reference, estimate, data_range=None) -> float:
 def _exact_spatial_mask(h: int, w: int, fraction: float, rng) -> np.ndarray:
     """(H, W) mask with exactly ``round(fraction * H * W)`` observed pixels."""
     mask = np.zeros(h * w, dtype=bool)
-    k = int(round(fraction * h * w))
+    k = round(fraction * h * w)
     if k > 0:
         mask[rng.permutation(h * w)[:k]] = True
     return mask.reshape(h, w)
@@ -324,11 +329,18 @@ def run_sparse_sampling_sweep(
 
 
 def integrate_maps_from_cube(cube, windows: dict[str, list[int]]) -> dict[str, np.ndarray]:
-    """Sum a ``(H, W, C)`` cube over each element's channel positions."""
+    """Sum a ``(H, W, C)`` cube over each element's channel positions.
+
+    A window value may be a single channel index or a list of them.
+    """
     cube = np.asarray(cube)
     if cube.ndim != 3:
         raise ValueError(f"cube must be 3-D (H, W, C), got shape {cube.shape}.")
-    return {el: cube[:, :, idx].sum(axis=2) for el, idx in windows.items()}
+    out = {}
+    for el, idx in windows.items():
+        selected = cube[:, :, idx]
+        out[el] = selected.sum(axis=2) if selected.ndim == 3 else selected
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -353,10 +365,7 @@ def _robust_vmax(data, q: float = 99.9) -> float:
     arr = np.asarray(data, dtype=np.float64)
     vals = arr[np.isfinite(arr)]
     vals = vals[vals > 0]
-    if vals.size:
-        return float(np.percentile(vals, q))
-    hi = float(np.max(vals)) if vals.size else 0.0
-    return hi if hi > 0 else 1.0
+    return float(np.percentile(vals, q)) if vals.size else 1.0
 
 
 def _require_matplotlib():
@@ -428,6 +437,17 @@ def make_image_figure(original, results, output_path, *, title: str,
     ``psnr_reconstruction``/``ssim_reconstruction`` (computed from the
     results when omitted — SSIM included).
     """
+    results = list(results)
+    if not results:
+        raise ValueError(
+            "make_image_figure requires at least one FractionResult "
+            "(got empty results)."
+        )
+    if metrics is not None and len(metrics) != len(results):
+        raise ValueError(
+            f"metrics must be parallel to results ({len(results)}), "
+            f"got {len(metrics)} entries."
+        )
     _require_matplotlib()
     import matplotlib.pyplot as plt
     from matplotlib.colors import PowerNorm
@@ -578,30 +598,53 @@ def make_eds_figure(orig_maps, per_fraction, elements, output_path, *,
 # ---------------------------------------------------------------------------
 
 def crop_arg(text):
-    """``--crop`` value: int square size, or ``y0,y1,x0,x1``."""
+    """``--crop`` value: int square size (>= 1), or ``y0,y1,x0,x1``.
+
+    Bounds are dimension-independent here (clipping to the actual
+    image happens in :func:`bpfa_em.patches.crop_box`); negative
+    values and empty/inverted ranges are rejected at parse time.
+    """
     if text is None:
         return None
+    if isinstance(text, bool):
+        raise argparse.ArgumentTypeError(
+            "--crop must be an int (square top-left) or y0,y1,x0,x1."
+        )
     if isinstance(text, (int, np.integer)):
-        return int(text)
+        n = int(text)
+        if n < 1:
+            raise argparse.ArgumentTypeError(f"--crop size must be >= 1, got {n}.")
+        return n
     try:
-        return int(text)
+        n = int(text)
     except (TypeError, ValueError):
-        parts = [int(v) for v in str(text).split(",")]
+        try:
+            parts = [int(v) for v in str(text).split(",")]
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                "--crop must be an int (square top-left) or y0,y1,x0,x1."
+            ) from None
         if len(parts) != 4:
             raise argparse.ArgumentTypeError(
                 "--crop must be an int (square top-left) or y0,y1,x0,x1."
             )
+        if any(p < 0 for p in parts):
+            raise argparse.ArgumentTypeError(
+                f"--crop values must be >= 0, got y0,y1,x0,x1 = {parts}."
+            )
+        if parts[1] <= parts[0] or parts[3] <= parts[2]:
+            raise argparse.ArgumentTypeError(
+                f"--crop stops must exceed starts (y0,y1,x0,x1), got {parts}."
+            )
         return ((parts[0], parts[1]), (parts[2], parts[3]))
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"--crop size must be >= 1, got {n}.")
+    return n
 
 
 def _crop_box(crop, ny: int, nx: int):
-    if crop is None:
-        return (0, ny), (0, nx)
-    if isinstance(crop, (int, np.integer)):
-        n = int(crop)
-        return (0, min(n, ny)), (0, min(n, nx))
-    (y0, y1), (x0, x1) = crop
-    return (max(0, int(y0)), min(int(y1), ny)), (max(0, int(x0)), min(int(x1), nx))
+    # Delegates to the shared validation in patches.crop_box.
+    return crop_box(crop, ny, nx)
 
 
 def _apply_crop(data: np.ndarray, crop) -> np.ndarray:
@@ -618,8 +661,8 @@ def _crop_electron_like(electron, full_shape, crop):
     (y0, y1), (x0, x1) = _crop_box(crop, ny, nx)
     sy = electron.shape[0] / max(1, ny)
     sx = electron.shape[1] / max(1, nx)
-    ey0, ey1 = int(round(y0 * sy)), int(round(y1 * sy))
-    ex0, ex1 = int(round(x0 * sx)), int(round(x1 * sx))
+    ey0, ey1 = round(y0 * sy), round(y1 * sy)
+    ex0, ex1 = round(x0 * sx), round(x1 * sx)
     ey0, ex0 = max(0, ey0), max(0, ex0)
     ey1, ex1 = min(electron.shape[0], ey1), min(electron.shape[1], ex1)
     if ey1 <= ey0 or ex1 <= ex0:
@@ -638,8 +681,18 @@ def _resolve_elements(path: Path, elements, slice_name: str) -> list:
     if wi:
         tokens = []
         for sym, line in sorted(wi.items(), key=lambda kv: ATOMIC_NUMBER.get(kv[0], 999)):
-            fam = line_family_from_line(line)
-            tokens.append(f"{sym}:{fam}" if fam else sym)
+            # ``line`` may join several line labels with "; " when an
+            # element has both K and L Window Integral maps; emit one
+            # token per distinct family so neither map is dropped.
+            fams = []
+            for part in str(line).split(";"):
+                fam = line_family_from_line(part.strip())
+                if fam is not None and fam not in fams:
+                    fams.append(fam)
+            if fams:
+                tokens.extend(f"{sym}:{fam}" for fam in fams)
+            else:
+                tokens.append(sym)
         return tokens
     return list(_DEFAULT_ELEMENTS)
 
@@ -679,8 +732,11 @@ def _metrics_vs_original(orig, est, data_range=None) -> dict:
 def add_sparse_compare_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("input", help="image (TIFF/PNG/JPEG/...) or .h5oina EDS file")
     p.add_argument("--fractions", "--sparsities", dest="fractions", nargs="+",
-                   type=float, default=list(DEFAULT_FRACTIONS),
-                   help="observed fractions to compare (default: 0.02 0.05 0.10 0.20 0.30)")
+                   type=float, metavar="FRACTION",
+                   default=list(DEFAULT_FRACTIONS),
+                   help="observed fractions to compare, as fractions in (0, 1]: "
+                        "e.g. --fractions 0.02 0.03 0.05 runs 2%%, 3%% and 5%% observed "
+                        f"(default: {' '.join(f'{f:g}' for f in DEFAULT_FRACTIONS)})")
     p.add_argument("--mask-mode", choices=["spatial", "spatial-independent", "voxel"],
                    default="spatial",
                    help="spatial: same pixel mask in every channel (default); "
@@ -688,8 +744,11 @@ def add_sparse_compare_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--elements", nargs="+", default=None,
                    help=".h5oina only: elements for window integrals, e.g. C O Si Al "
                         "or Fe:L (default: the file's Window Integral elements, else C O Si Al)")
-    p.add_argument("--half-width", type=float, default=0.05,
-                   help="element window half-width in keV (default 0.05)")
+    # default=None marks "not supplied" so the flag can be rejected
+    # on non-h5oina input instead of silently ignored; the effective
+    # default (0.05 keV) is resolved in run().
+    p.add_argument("--half-width", type=float, default=None,
+                   help=".h5oina only: element window half-width in keV (default 0.05)")
     p.add_argument("--slice", default="1", help=".h5oina slice name (default 1)")
     p.add_argument("--crop", type=crop_arg, default=None,
                    help="int square top-left crop, or y0,y1,x0,x1 (quick tests)")
@@ -759,7 +818,8 @@ def run(args, parser=None) -> int:
 
     fractions = sorted({float(f) for f in args.fractions})
     if not fractions or any(not 0.0 < f <= 1.0 for f in fractions):
-        _error("--fractions values must be in (0, 1]")
+        _error("--fractions/--sparsities values must be fractions in (0, 1] "
+               "(e.g. 0.1 for 10% observed)")
     if args.patch_size is not None and args.patch_size < 1:
         _error("--patch-size must be >= 1")
     if args.step is not None and args.step < 1:
@@ -768,10 +828,15 @@ def run(args, parser=None) -> int:
         _error("--K, --epochs and --batch-size must be >= 1")
     if args.max_atoms is not None and args.max_atoms < 1:
         _error("--max-atoms must be >= 1")
+    if args.max_atoms is not None and args.max_atoms > args.K:
+        _error(f"--max-atoms must be <= --K ({args.K}), got {args.max_atoms}")
     if args.sigma is not None and not (np.isfinite(args.sigma) and args.sigma > 0):
         _error("--sigma must be positive and finite")
-    if not np.isfinite(args.half_width) or args.half_width <= 0:
+    if args.half_width is not None and (
+        not np.isfinite(args.half_width) or args.half_width <= 0
+    ):
         _error("--half-width must be positive and finite")
+    half_width = 0.05 if args.half_width is None else args.half_width
     if not np.isfinite(args.gamma) or args.gamma <= 0:
         _error("--gamma must be positive and finite")
     if args.dpi is not None and args.dpi < 1:
@@ -784,12 +849,16 @@ def run(args, parser=None) -> int:
         raise FileNotFoundError(f"input not found: {input_path}")
     is_eds = input_path.suffix.lower() == ".h5oina"
     params = _resolve_model_params(args, is_eds)
+    if params["step"] > params["patch_size"]:
+        _error("--step must be <= --patch-size (larger strides leave uncovered pixels)")
     dpi = args.dpi if args.dpi is not None else (150 if is_eds else 180)
     frac_desc = ", ".join(f"{f:.0%}" for f in fractions)
     t_start = time.perf_counter()
 
-    if not is_eds and (args.elements or args.no_electron_panel):
-        _error("--elements/--no-electron-panel are only valid for .h5oina input")
+    if not is_eds and (args.elements or args.no_electron_panel
+                       or args.half_width is not None):
+        _error("--elements/--no-electron-panel/--half-width are only valid "
+               "for .h5oina input")
 
     cube = None
     electron = None
@@ -800,7 +869,7 @@ def run(args, parser=None) -> int:
         elements = _resolve_elements(input_path, args.elements, args.slice)
         print(f"loading EDS cube {input_path} (elements {elements}) ...", flush=True)
         cube = load_h5oina(input_path, elements=elements,
-                           half_width_kev=args.half_width, crop=args.crop,
+                           half_width_kev=half_width, crop=args.crop,
                            slice_name=args.slice)
         data = cube.data
         windows = cube.element_windows(elements)
@@ -826,8 +895,6 @@ def run(args, parser=None) -> int:
 
     if params["patch_size"] > min(data.shape[0], data.shape[1]):
         _error(f"patch size {params['patch_size']} exceeds image dimensions {data.shape[:2]}")
-    if params["step"] > params["patch_size"]:
-        _error("--step must be <= --patch-size (larger strides leave uncovered pixels)")
 
     print(f"BPFA-EM sweep: fractions {frac_desc} observed, mask={args.mask_mode}, "
           f"K={params['K']} patch={params['patch_size']} step={params['step']} "
@@ -910,7 +977,7 @@ def run(args, parser=None) -> int:
                 arrays["channel_indices"] = cube.channel_indices
         summary.update({
             "elements": elements, "element_symbols": symbols,
-            "half_width_kev": args.half_width, "cube_shape": list(cube.data.shape),
+            "half_width_kev": half_width, "cube_shape": list(cube.data.shape),
             "channel_indices": [int(c) for c in cube.channel_indices]
             if cube.channel_indices is not None else None,
             "windows_cube_positions": {e: [int(i) for i in idx] for e, idx in windows.items()},

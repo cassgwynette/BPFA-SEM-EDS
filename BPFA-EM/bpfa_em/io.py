@@ -37,6 +37,7 @@ from .elements import (
     line_family_from_line,
     parse_element_token,
 )
+from .patches import crop_box
 
 __all__ = [
     "EDSCube",
@@ -55,7 +56,7 @@ _IMAGE_SUFFIXES = {
 
 def _require_h5py():
     try:
-        import h5py  # noqa: F401
+        import h5py
     except ImportError as exc:  # pragma: no cover - exercised only without h5py
         raise ImportError(
             "h5py is required to read .h5oina files; install with "
@@ -84,17 +85,55 @@ def _scalar(obj, default=None):
 
 
 def _find_eds_group(h5file, h5py, slice_name: str = "1"):
-    """Locate ``(slice_name, EDS group)``; handles ``EDS``/``EDS1``/..."""
+    """Locate ``(slice_name, EDS group)``; handles ``EDS``/``EDS1``/...
+
+    An explicitly requested slice that does not exist is an error
+    (listing the available slices) rather than silently loading a
+    different slice.  The sole exception is the default ``"1"``: when
+    absent and the file has exactly one slice group, that group is
+    used, preserving the historical convenience for files whose only
+    slice is named differently.
+    """
     if slice_name not in h5file:
+        candidates: list[str] = []
         if "Index" in h5file:
-            idx = np.asarray(h5file["Index"][()]).reshape(-1)
-            first = idx[0] if idx.size else slice_name
-            slice_name = first.decode() if isinstance(first, bytes) else str(first)
-        else:
-            slice_name = next(
+            try:
+                idx = np.asarray(h5file["Index"][()]).reshape(-1)
+            except Exception:  # noqa: BLE001 - fall through to group scan
+                idx = np.asarray([])
+            for first in idx:
+                name = (
+                    first.decode("utf-8", errors="replace")
+                    if isinstance(first, bytes)
+                    else str(first)
+                )
+                if (
+                    name in h5file
+                    and isinstance(h5file[name], h5py.Group)
+                    and name not in candidates
+                ):
+                    candidates.append(name)
+        if not candidates:
+            candidates = [
                 k for k, v in h5file.items() if isinstance(v, h5py.Group)
+            ]
+        if not candidates:
+            raise KeyError(
+                f"No slice groups found in {h5file.filename}; "
+                f"cannot locate EDS slice {slice_name!r}."
+            )
+        if slice_name == "1" and len(candidates) == 1:
+            slice_name = candidates[0]
+        else:
+            raise KeyError(
+                f"EDS slice {slice_name!r} not found in {h5file.filename} "
+                f"(available slices: {candidates})."
             )
     slice_grp = h5file[slice_name]
+    if not isinstance(slice_grp, h5py.Group):
+        raise KeyError(
+            f"slice {slice_name!r} in {h5file.filename} is not a group."
+        )
     for key, obj in slice_grp.items():
         if isinstance(obj, h5py.Group) and key.startswith("EDS"):
             return slice_name, obj
@@ -117,8 +156,16 @@ def _find_spectral_dataset(data_grp, h5py, n_pixels: int):
 
 
 def _window_integral_info(data_grp, h5py):
-    """``{symbol: {"line": str, "dataset": ds}}`` from Window Integral maps."""
-    out = {}
+    """Window Integral maps as a list of per-dataset entries.
+
+    Each entry is ``{"symbol", "family", "line", "dataset",
+    "atomic_number"}``.  A list (not a symbol-keyed dict) is returned
+    so that an element with both K- and L-line maps keeps *both*
+    datasets instead of the later one overwriting the earlier.
+    ``family`` is ``"K"``/``"L"`` inferred from the line label, or
+    ``None`` when it cannot be inferred.
+    """
+    out = []
     wi = data_grp.get("Window Integral") if hasattr(data_grp, "get") else None
     if wi is None or not isinstance(wi, h5py.Group):
         return out
@@ -129,13 +176,37 @@ def _window_integral_info(data_grp, h5py):
         if not match:
             continue
         symbol = match.group(1)
-        line = ds.attrs.get("X-ray Line")
-        out[symbol] = {
-            "line": str(line) if line is not None else name,
-            "dataset": ds,
-            "atomic_number": int(_scalar(ds.attrs.get("Atomic Number"), ATOMIC_NUMBER.get(symbol, 999))),
-        }
+        raw_line = ds.attrs.get("X-ray Line")
+        if raw_line is None:
+            line = name
+        elif isinstance(raw_line, bytes):
+            line = raw_line.decode("utf-8", errors="replace")
+        else:
+            line = str(raw_line)
+        try:
+            atomic_number = int(_scalar(
+                ds.attrs.get("Atomic Number"), ATOMIC_NUMBER.get(symbol, 999)
+            ))
+        except (TypeError, ValueError):
+            atomic_number = ATOMIC_NUMBER.get(symbol, 999)
+        out.append(
+            {
+                "symbol": symbol,
+                "family": line_family_from_line(line),
+                "line": line,
+                "dataset": ds,
+                "atomic_number": atomic_number,
+            }
+        )
     return out
+
+
+def _wi_lines_by_symbol(wi_entries) -> dict:
+    """Collapse WI entries to ``{symbol: line}`` (lines joined with ``; ``)."""
+    out: dict[str, list[str]] = {}
+    for entry in wi_entries:
+        out.setdefault(entry["symbol"], []).append(entry["line"])
+    return {sym: "; ".join(out[sym]) for sym in sorted(out)}
 
 
 @dataclass
@@ -145,8 +216,10 @@ class EDSCube:
     ``data`` is ``(Y, X, E)`` float32 counts.  For spectrum files
     ``channel_indices`` holds the global spectrum channel of each
     cube channel and ``energies_kev`` their centre energies; for
-    window-integral-only files each channel is one element's map
-    (``window_elements`` lists them, in channel order).
+    window-integral-only files each channel is one element line's map
+    (``window_elements`` lists the element symbol per channel, in
+    channel order, and ``window_lines`` the corresponding line label;
+    an element with both K and L maps therefore appears twice).
     """
 
     data: np.ndarray
@@ -159,6 +232,11 @@ class EDSCube:
     source_path: str | None = None
     slice_name: str = "1"
     metadata: dict = field(default_factory=dict)
+    # Appended last (after metadata) to keep positional construction
+    # of existing fields stable.  Parallel to ``window_elements`` for
+    # window-integral cubes; ``None`` for spectrum cubes / hand-built
+    # cubes that don't record line labels.
+    window_lines: list | None = None
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -167,28 +245,52 @@ class EDSCube:
     def element_windows(self, tokens, half_width_kev: float = 0.05) -> dict[str, list[int]]:
         """Channel *positions in this cube* per element token.
 
-        For window-integral cubes this is one position per element;
-        for extracted spectrum cubes it intersects the requested
-        energy windows with ``channel_indices``.
+        For window-integral cubes this is the position(s) of the
+        element's map channel(s): all of them when no line family is
+        given, or only those of the requested family (``"Fe:L"``)
+        when one is.  For extracted spectrum cubes it intersects the
+        requested energy windows with ``channel_indices``.
         """
         tokens = list(tokens)
         if self.window_elements is not None:
-            out = {}
+            out: dict[str, list[int]] = {}
+            lines = self.window_lines or []
             for token in tokens:
-                symbol, _fam = parse_element_token(token)
+                symbol, fam = parse_element_token(token)
                 if symbol not in self.window_elements:
                     raise ValueError(
                         f"element {symbol!r} not in window-integral cube "
-                        f"(available: {self.window_elements})."
+                        f"(available: {sorted(set(self.window_elements))})."
                     )
-                out[symbol] = [self.window_elements.index(symbol)]
+                positions = []
+                for i, el in enumerate(self.window_elements):
+                    if el != symbol:
+                        continue
+                    if fam is not None and i < len(lines):
+                        line_fam = line_family_from_line(lines[i])
+                        if line_fam is not None and line_fam != fam:
+                            continue
+                    positions.append(i)
+                if not positions:
+                    raise ValueError(
+                        f"element {symbol!r} line family {fam!r} not in "
+                        f"window-integral cube (available lines: "
+                        f"{[lines[i] for i, el in enumerate(self.window_elements) if el == symbol and i < len(lines)]})."
+                    )
+                # Union across tokens for the same symbol (e.g. a
+                # bare "Fe" token plus "Fe:L") instead of overwriting.
+                out[symbol] = sorted(set(out.get(symbol, [])) | set(positions))
             return out
         if self.channel_indices is None or self.channel_width_kev is None:
             raise ValueError("this cube has no spectrum channel mapping.")
         n_global = int(self.channel_indices.max()) + 1 if self.channel_indices.size else 0
         # n_global is a lower bound only if the last channel was kept;
-        # channel_windows needs the true total.  Prefer the stored total.
-        n_global = int(self.metadata.get("number_channels", n_global))
+        # channel_windows needs the true total.  Prefer the stored
+        # total, treating a present-but-None/0 value as absent (a
+        # plain .get(..., default) would crash on int(None)).
+        stored_total = self.metadata.get("number_channels")
+        if stored_total:
+            n_global = int(stored_total)
         global_windows = channel_windows(
             start_kev=float(self.start_kev), width_kev=float(self.channel_width_kev),
             n_channels=n_global, tokens=tokens, half_width_kev=half_width_kev,
@@ -225,13 +327,11 @@ def _normalise_channels(channels, n_channels: int) -> list[int]:
 
 
 def _crop_slice(crop, ny: int, nx: int) -> tuple[slice, slice]:
-    if crop is None:
-        return slice(0, ny), slice(0, nx)
-    if isinstance(crop, (int, np.integer)):  # square top-left crop
-        n = int(crop)
-        return slice(0, min(n, ny)), slice(0, min(n, nx))
-    (y0, y1), (x0, x1) = crop
-    return slice(int(y0), int(y1)), slice(int(x0), int(x1))
+    # Shared validation (patches.crop_box): negative/empty crops are
+    # clear ValueErrors and oversized stops clip to the image, so
+    # the Spectrum and Window-Integral paths below behave identically.
+    (y0, y1), (x0, x1) = crop_box(crop, ny, nx)
+    return slice(y0, y1), slice(x0, x1)
 
 
 def load_h5oina(
@@ -258,7 +358,8 @@ def load_h5oina(
         for window-integral-only files ``elements`` selects maps.
     crop:
         ``None``, a square top-left size ``int``, or
-        ``((y0, y1), (x0, x1))``.
+        ``((y0, y1), (x0, x1))``; see :func:`bpfa_em.patches.crop_box`
+        (negative/empty crops are errors, oversized stops clip).
 
     Returns an :class:`EDSCube`.
     """
@@ -287,40 +388,72 @@ def load_h5oina(
             "beam_voltage_kV": _scalar(hdr.get("Beam Voltage")),
             "analysis_label": _scalar(hdr.get("Analysis Label")),
         }
-        elements_available = {sym: info["line"] for sym, info in wi.items()}
+        elements_available = _wi_lines_by_symbol(wi)
 
         if spec_ds is None:
-            # Window-integral-only file: channels are element maps.
+            # Window-integral-only file: channels are element line maps
+            # (one per dataset, so K and L maps of an element are
+            # separate channels).
             if channels is not None:
                 raise ValueError(
                     "file has no Spectrum dataset (window-integral maps "
                     "only); use elements= to select maps."
                 )
+            if not wi:
+                raise ValueError(
+                    f"{path.name} (slice {resolved_slice!r}) has neither a "
+                    "Spectrum dataset nor Window Integral maps to load; "
+                    "nothing to extract (check the file/slice is an EDS acquisition)."
+                )
             if elements is not None:
-                tokens = [parse_element_token(t)[0] for t in elements]
-                missing = [t for t in tokens if t not in wi]
-                if missing:
-                    raise ValueError(
-                        f"elements {missing} not in Window Integral "
-                        f"(available: {sorted(wi)})."
-                    )
-                chosen = tokens
+                chosen_entries = []
+                seen_ds = set()
+                for token in elements:
+                    symbol, fam = parse_element_token(token)
+                    matches = [
+                        e for e in wi
+                        if e["symbol"] == symbol
+                        and (fam is None or e["family"] is None or e["family"] == fam)
+                    ]
+                    if not matches:
+                        if any(e["symbol"] == symbol for e in wi):
+                            raise ValueError(
+                                f"element token {token!r}: no Window Integral "
+                                f"map for {symbol} line family {fam!r} "
+                                f"(available lines: "
+                                f"{sorted({e['line'] for e in wi if e['symbol'] == symbol})})."
+                            )
+                        raise ValueError(
+                            f"element {symbol!r} not in Window Integral "
+                            f"(available: {sorted({e['symbol'] for e in wi})})."
+                        )
+                    for entry in matches:
+                        if id(entry["dataset"]) not in seen_ds:
+                            seen_ds.add(id(entry["dataset"]))
+                            chosen_entries.append(entry)
             else:
-                chosen = sorted(wi, key=lambda s: wi[s]["atomic_number"])
+                chosen_entries = sorted(
+                    wi,
+                    key=lambda e: (
+                        e["atomic_number"], e["symbol"],
+                        {"K": 0, "L": 1}.get(e["family"], 2), e["line"],
+                    ),
+                )
             cols = []
             energies = []
-            for sym in chosen:
-                ds = wi[sym]["dataset"]
+            for entry in chosen_entries:
+                sym = entry["symbol"]
+                ds = entry["dataset"]
                 flat = np.asarray(ds[()]).reshape(-1)
                 if flat.size != nx * ny:
                     raise ValueError(
-                        f"Window Integral map {sym!r} has {flat.size} pixels, "
+                        f"Window Integral map {entry['line']!r} has {flat.size} pixels, "
                         f"expected {nx * ny}."
                     )
                 img = flat.reshape(ny, nx)[y_sl, x_sl]
                 cols.append(img)
                 try:
-                    fam = line_family_from_line(wi[sym]["line"]) or "K"
+                    fam = entry["family"] or "K"
                     energies.append(element_energy(sym, fam)[0])
                 except ValueError:
                     energies.append(float("nan"))
@@ -330,9 +463,11 @@ def load_h5oina(
             )
             return EDSCube(
                 data=cube, energies_kev=np.asarray(energies, dtype=float),
-                window_elements=list(chosen), elements_available=elements_available,
+                window_elements=[e["symbol"] for e in chosen_entries],
+                elements_available=elements_available,
                 channel_width_kev=width_ev / 1000.0, start_kev=start_ev / 1000.0,
                 source_path=str(path), slice_name=resolved_slice, metadata=meta,
+                window_lines=[e["line"] for e in chosen_entries],
             )
 
         # Spectrum file.
@@ -370,7 +505,11 @@ def load_h5oina(
             cube[y0 - y_sl.start : y1 - y_sl.start] = chunk.reshape(
                 y1 - y0, nx, len(global_chans)
             )[:, x_sl, :]
-    energies = (start_ev + np.asarray(global_chans, dtype=float) * width_ev) / 1000.0
+    # Centre energy of each channel: channel c covers
+    # [start + c*width, start + (c+1)*width), so its centre is at
+    # start + (c + 0.5) * width (previously the low edge was returned
+    # despite EDSCube documenting centre energies).
+    energies = (start_ev + (np.asarray(global_chans, dtype=float) + 0.5) * width_ev) / 1000.0
     return EDSCube(
         data=cube, energies_kev=energies,
         channel_indices=np.asarray(global_chans, dtype=int),
@@ -413,11 +552,21 @@ def load_h5oina_electron_image(path, *, slice_name: str = "1") -> np.ndarray | N
         hdr = electron_grp.get("Header")
         xc = int(_scalar(hdr.get("X Cells"), 0)) if isinstance(hdr, h5py.Group) else 0
         yc = int(_scalar(hdr.get("Y Cells"), 0)) if isinstance(hdr, h5py.Group) else 0
-        flat = np.asarray(ds[()]).reshape(-1)
+        arr = np.asarray(ds[()])
+        if arr.ndim == 2:
+            # Respect the stored 2-D shape: header (Y Cells, X Cells)
+            # as-is, transposed (X, Y) storage transposed back.
+            # (Previously any 2-D dataset was flattened and reshaped
+            # to (yc, xc), scrambling (xc, yc)-stored images.)
+            if xc > 0 and yc > 0:
+                if arr.shape == (yc, xc):
+                    return arr
+                if arr.shape == (xc, yc):
+                    return arr.T
+            return arr
+        flat = arr.reshape(-1)
         if xc > 0 and yc > 0 and flat.size == xc * yc:
             return flat.reshape(yc, xc)
-        if ds.ndim == 2:
-            return np.asarray(ds[()])
         raise ValueError(
             f"electron image {ds.name} has {flat.size} pixels but header "
             f"reports {xc} x {yc}."
@@ -438,17 +587,17 @@ def h5oina_info(path, *, slice_name: str = "1") -> dict:
         ny = int(_scalar(hdr.get("Y Cells"), 1))
         spec = _find_spectral_dataset(data_grp, h5py, nx * ny)
         wi = _window_integral_info(data_grp, h5py)
-        electron = None
-        try:
-            # Cheap shape probe: reuse the public loader on the open file
-            # would reopen it; instead just note presence here.
-            slice_grp = f[resolved]
-            for key, obj in slice_grp.items():
-                if isinstance(obj, h5py.Group) and key.lower().startswith("electron image"):
-                    electron = key
-                    break
-        except Exception:
-            electron = None
+        # Cheap presence probe only (the public loader would reopen
+        # the file); _find_eds_group already validated the slice group.
+        electron = next(
+            (
+                key
+                for key, obj in f[resolved].items()
+                if isinstance(obj, h5py.Group)
+                and key.lower().startswith("electron image")
+            ),
+            None,
+        )
         return {
             "file": str(path),
             "slice": resolved,
@@ -461,7 +610,7 @@ def h5oina_info(path, *, slice_name: str = "1") -> dict:
             "spectrum_dataset": spec.name if spec is not None else None,
             "spectrum_shape": tuple(spec.shape) if spec is not None else None,
             "spectrum_dtype": str(spec.dtype) if spec is not None else None,
-            "window_integral_elements": {s: i["line"] for s, i in sorted(wi.items())},
+            "window_integral_elements": _wi_lines_by_symbol(wi),
             "has_electron_image": electron is not None,
             "electron_group": electron,
         }
@@ -471,25 +620,39 @@ def h5oina_info(path, *, slice_name: str = "1") -> dict:
 # 2-D images
 # ---------------------------------------------------------------------------
 
-def _as_image_array(arr: np.ndarray, page: int) -> np.ndarray:
+def _as_image_array(arr: np.ndarray, page: int = 0, *, axis0_is_pages: bool = False) -> np.ndarray:
+    """Normalise a loaded array to ``(H, W)`` or ``(H, W, C)`` float32.
+
+    A 3-D array is interpreted as an image/cube ``(H, W, C)`` and
+    returned with *all* channels kept (any ``C``, including 2 or 4+),
+    except a singleton trailing channel which is dropped.  Only when
+    ``axis0_is_pages`` is set (multi-page TIFF data read via tifffile,
+    which returns the whole stack at once) is axis 0 treated as pages
+    and ``page`` used to select one frame.  Callers that have already
+    selected a frame (Pillow ``seek``) must pass ``axis0_is_pages=False``.
+    """
     arr = np.asarray(arr)
     while arr.ndim > 3:
         squeezed = np.squeeze(arr)
         if squeezed.ndim == arr.ndim:
             break
         arr = squeezed
+    selected_page = False
+    if axis0_is_pages and arr.ndim in (3, 4):
+        if not 0 <= page < arr.shape[0]:
+            raise ValueError(
+                f"page {page} out of range for stack with {arr.shape[0]} pages."
+            )
+        arr = arr[page]
+        selected_page = True
     if arr.ndim == 2:
+        if axis0_is_pages and not selected_page and page != 0:
+            raise ValueError(f"page {page} out of range for a single-page image.")
         return arr.astype(np.float32)
     if arr.ndim == 3:
         if arr.shape[-1] == 1:
             return arr[:, :, 0].astype(np.float32)
-        if arr.shape[-1] in (3, 4):
-            return arr[:, :, :3].astype(np.float32)  # drop alpha if present
-        if 0 <= page < arr.shape[0]:
-            return arr[page].astype(np.float32)
-        raise ValueError(
-            f"page {page} out of range for stack with {arr.shape[0]} pages."
-        )
+        return arr.astype(np.float32)
     raise ValueError(f"expected a 2-D or colour image, got shape {arr.shape}.")
 
 
@@ -499,20 +662,35 @@ def load_image(path, *, page: int = 0) -> np.ndarray:
     Supports Pillow formats (TIFF/PNG/JPEG/BMP/GIF/WebP/PGM/PPM),
     tifffile (16-bit and multi-page TIFF), ``.npy`` and ``.npz``
     (key ``data``/``arr``/``image`` if present, else the first array).
+    ``.npy``/``.npz`` arrays are returned as stored — ``(H, W)`` or
+    ``(H, W, C)`` with any channel count ``C`` (e.g. an extracted EDS
+    cube fed back in) — except that a nonzero ``page`` selects along
+    axis 0 for stacked arrays.  For multi-page TIFFs, ``page``
+    selects the frame.  A negative ``page`` is rejected up front for
+    every format (previously some formats silently ignored it or
+    masked it behind a fallback-loader error).
     """
+    if page < 0:
+        raise ValueError(f"page must be >= 0, got {page}.")
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"image not found: {path}")
     suffix = path.suffix.lower()
     if suffix == ".npy":
-        return _as_image_array(np.load(path, allow_pickle=False), page)
+        # Arrays are stored data: keep (H, W, C) as-is at page=0; a
+        # nonzero page explicitly requests axis-0 (stack) selection.
+        return _as_image_array(
+            np.load(path, allow_pickle=False), page, axis0_is_pages=(page != 0)
+        )
     if suffix == ".npz":
         with np.load(path, allow_pickle=False) as z:
             keys = list(z.keys())
             key = next((k for k in ("data", "arr", "image", "array") if k in z), keys[0] if keys else None)
             if key is None:
                 raise ValueError(f"{path} contains no arrays.")
-            return _as_image_array(np.asarray(z[key]), page)
+            return _as_image_array(
+                np.asarray(z[key]), page, axis0_is_pages=(page != 0)
+            )
     pil_exc = None
     try:
         from PIL import Image
@@ -538,8 +716,10 @@ def load_image(path, *, page: int = 0) -> np.ndarray:
                     arr = np.asarray(img.convert("RGBA"))[:, :, :3]
                 else:
                     arr = np.asarray(img)
-            return _as_image_array(arr, page)
-        except Exception as exc:  # noqa: BLE001 - fall back to tifffile
+            # Pillow already seeked to ``page`` above: this is a single
+            # frame, never a stack.
+            return _as_image_array(arr, page, axis0_is_pages=False)
+        except Exception as exc:  # noqa: BLE001 - fall back to tifffile below
             pil_exc = exc
     try:
         import tifffile
@@ -551,11 +731,12 @@ def load_image(path, *, page: int = 0) -> np.ndarray:
         ) from exc
     try:
         arr = tifffile.imread(path)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise RuntimeError(
             f"could not load image {path} with Pillow ({pil_exc}) or tifffile ({exc})."
         ) from exc
-    return _as_image_array(arr, page)
+    # tifffile returns the whole stack at once: axis 0 is pages.
+    return _as_image_array(arr, page, axis0_is_pages=True)
 
 
 def load_data(path, **kwargs):

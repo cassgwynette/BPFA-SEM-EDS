@@ -4,13 +4,21 @@ import json
 
 import numpy as np
 import pytest
-from test_h5oina import make_h5oina
-
 from bpfa_em import make_random_mask, psnr, run_sparse_sampling_sweep, ssim
 from bpfa_em.cli import main as cli_main
-from bpfa_em.sparse_compare import _crop_electron_like
+from bpfa_em.sparse_compare import (
+    DEFAULT_FRACTIONS,
+    _apply_crop,
+    _crop_box,
+    _crop_electron_like,
+    build_parser,
+    crop_arg,
+    integrate_maps_from_cube,
+    make_image_figure,
+)
+from test_h5oina import make_h5oina
 
-SMALL_PARAMS = dict(K=16, patch_size=4, step=2, batch_size=64, n_epochs=1)
+SMALL_PARAMS = {"K": 16, "patch_size": 4, "step": 2, "batch_size": 64, "n_epochs": 1}
 
 
 def _synthetic_image():
@@ -93,6 +101,68 @@ def test_crop_electron_like():
     cropped = _crop_electron_like(electron, full, 5)  # 5x5 EDS -> 10x10 electron
     assert cropped.shape == (10, 10)
     np.testing.assert_array_equal(cropped, electron[:10, :10])
+
+
+def test_crop_arg_and_box_validation():
+    import argparse
+
+    assert crop_arg("16") == 16
+    assert crop_arg("2,10,3,11") == ((2, 10), (3, 11))
+    for bad in ("-5", "0", "-1,5,0,5", "5,3,0,4", "5,5,0,4", "abc", "1,2,3"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            crop_arg(bad)
+
+    # Oversized stops clip; negative/empty/out-of-range crops error.
+    assert _crop_box(999, 10, 12) == ((0, 10), (0, 12))
+    assert _crop_box(((2, 9999), (3, 9999)), 10, 12) == ((2, 10), (3, 12))
+    for bad in (-5, 0, ((-1, 5), (0, 5)), ((0, 5), (3, 3)),
+                ((20, 30), (0, 5)), True, ((0.5, 5), (0, 5))):
+        with pytest.raises(ValueError):
+            _crop_box(bad, 10, 12)
+    # Regression: crop=-5 must not slice 0:-5 off the image.
+    assert _apply_crop(np.zeros((20, 20)), 999).shape == (20, 20)
+    with pytest.raises(ValueError):
+        _apply_crop(np.zeros((20, 20)), -5)
+
+
+def test_integrate_maps_from_cube_scalar_and_list():
+    cube = np.arange(2 * 3 * 4).reshape(2, 3, 4)
+    maps = integrate_maps_from_cube(cube, {"A": [0, 2], "B": 1})
+    np.testing.assert_array_equal(maps["A"], cube[:, :, 0] + cube[:, :, 2])
+    np.testing.assert_array_equal(maps["B"], cube[:, :, 1])
+
+
+def test_make_image_figure_empty_results(tmp_path):
+    # Regression: empty results died inside matplotlib with a cryptic
+    # "Number of rows must be a positive integer" error.
+    with pytest.raises(ValueError, match="at least one FractionResult"):
+        make_image_figure(np.zeros((8, 8)), [], tmp_path / "x.png", title="x")
+    with pytest.raises(ValueError, match="parallel to results"):
+        make_image_figure(
+            np.zeros((8, 8)), [None], tmp_path / "x.png", title="x", metrics=[]
+        )
+
+
+def test_fractions_are_plain_fractions(tmp_path):
+    # --fractions are fractions in (0, 1]: 0.1 means 10% observed,
+    # exactly like run_sparse_sampling_sweep() and --mask-frac.
+    # (Regression: they briefly took percents, so 0.1 meant 0.1%.)
+    parser = build_parser()
+    args = parser.parse_args(["img.png", "--fractions", "0.02", "0.1", "1"])
+    assert args.fractions == [0.02, 0.1, 1.0]
+    args = parser.parse_args(["img.png"])
+    assert args.fractions == list(DEFAULT_FRACTIONS)
+
+    # Out-of-range values (including percent-style "10") are rejected.
+    p = tmp_path / "img.npy"
+    np.save(p, _synthetic_image())
+    for bad in ("0", "2", "10", "-0.1"):
+        with pytest.raises(SystemExit) as excinfo:
+            cli_main([
+                "sparse-compare", str(p), "--fractions", bad,
+                "--output", str(tmp_path / "fig.png"),
+            ])
+        assert excinfo.value.code == 2, bad
 
 
 # -- CLI end to end ---------------------------------------------------------
