@@ -10,6 +10,10 @@ from __future__ import annotations
 import math
 import re
 
+import numpy as np
+
+from .patches import _as_int
+
 K_ALPHA_KEV = {
     "B": 0.183, "C": 0.277, "N": 0.392, "O": 0.525, "F": 0.677,
     "Na": 1.041, "Mg": 1.254, "Al": 1.487, "Si": 1.740, "P": 2.013,
@@ -35,6 +39,18 @@ ATOMIC_NUMBER = {
     "Cu": 29, "Zn": 30, "Ga": 31, "Ge": 32, "As": 33, "Se": 34, "Br": 35,
     "Sr": 38, "Y": 39, "Zr": 40, "Nb": 41, "Mo": 42,
 }
+
+
+def _finite_float(value, name: str) -> float:
+    """``value`` as a finite float, rejecting bools/strings/NaN/inf."""
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be a number, got bool.")
+    if isinstance(value, (str, bytes)):
+        raise TypeError(f"{name} must be a number, got {type(value).__name__}.")
+    out = float(value)
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite, got {value!r}.")
+    return out
 
 
 def parse_element_token(token: str) -> tuple[str, str | None]:
@@ -75,7 +91,14 @@ def line_family_from_line(line: str | None) -> str | None:
 def element_energy(symbol: str, family: str | None = None) -> tuple[float, str]:
     """Return ``(energy_kev, family)`` for an element/line token."""
     symbol, parsed = parse_element_token(symbol)
-    fam = family or parsed or "K"
+    if family is not None:
+        fam = str(family).strip().upper()
+        if fam not in ("K", "L"):
+            raise ValueError(
+                f"Unknown line family {family!r}; use 'K' or 'L'."
+            )
+    else:
+        fam = parsed or "K"
     table = L_ALPHA_KEV if fam == "L" else K_ALPHA_KEV
     if symbol not in table:
         raise ValueError(
@@ -101,10 +124,27 @@ def channel_windows(
     windows are unioned under the single symbol key rather than the
     later token overwriting the earlier one.
     """
+    # NaN comparisons are all False, so finiteness must be checked
+    # explicitly or NaN inputs slip through to math.floor(nan).
+    width_kev = _finite_float(width_kev, "width_kev")
+    start_kev = _finite_float(start_kev, "start_kev")
+    half_width_kev = _finite_float(half_width_kev, "half_width_kev")
+    n_channels = _as_int(n_channels, "n_channels")
     if width_kev <= 0 or n_channels < 1:
         raise ValueError("width_kev must be > 0 and n_channels >= 1.")
     if half_width_kev <= 0:
         raise ValueError("half_width_kev must be > 0.")
+    if isinstance(tokens, str):
+        tokens = [tokens]
+    else:
+        try:
+            tokens = list(tokens)
+        except TypeError as exc:
+            raise TypeError(
+                "tokens must be an element token or an iterable of tokens."
+            ) from exc
+    if not tokens:
+        raise ValueError("tokens must contain at least one element token.")
     windows: dict[str, list[int]] = {}
     for token in tokens:
         symbol, family = parse_element_token(token)

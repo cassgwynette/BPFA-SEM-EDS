@@ -87,6 +87,51 @@ def test_update_precisions_smoke():
     assert np.all(np.isfinite(model.dictionary_))
 
 
+def _known_model_batches(rng, D, B=512):
+    # Patches from the exact generative model: 3 active atoms,
+    # u ~ N(0, 1) (gamma_w = 1), noise sigma = 0.1.
+    n, K = D.shape
+    X = np.zeros((B, n))
+    for i in range(B):
+        A = rng.choice(K, size=3, replace=False)
+        X[i] = D[:, A] @ rng.standard_normal(3) + rng.standard_normal(n) * 0.1
+    return X
+
+
+def test_update_precisions_recovers_known_values():
+    # Known-truth recovery (regression for the corrected estimators):
+    # gamma_w active-only (was anchored near its 0.1 start by a
+    # prior-echo term for inactive weights), sigma from expected
+    # residual, gamma_d from the stored dictionary (unit atoms in
+    # R^64 have entry variance 1/64, so gamma_d -> ~64).
+    rng = np.random.default_rng(42)
+    n, K = 64, 32
+    D = rng.standard_normal((n, K))
+    D /= np.linalg.norm(D, axis=0)
+    model = BPFAEM(K=K, patch_size=8, batch_size=512, seed=0,
+                   dictionary=D.copy(), gamma_w=0.1, sigma=0.2,
+                   gamma_d=1.0, update_precisions=True,
+                   normalize_dictionary=False)
+    for _ in range(30):
+        model.partial_fit(_known_model_batches(rng, D))
+    assert 0.4 < model.gamma_w_ < 1.6  # true 1.0, started at 0.1
+    assert model.sigma_ == pytest.approx(0.1, abs=0.03)  # started at 0.2
+    assert model.gamma_d_ > 30  # true ~64 for unit atoms, started at 1
+
+
+def test_gamma_d_frozen_when_dictionary_normalised():
+    # With column normalisation the stored entry variance is 1/n
+    # identically, so gamma_d is redundant and must not drift.
+    img = smooth_image(32, 32, seed=7)
+    rng = np.random.default_rng(8)
+    mask = rng.random(img.shape) < 0.4
+    model = BPFAEM(K=24, patch_size=6, batch_size=128, n_epochs=1,
+                   gamma_d=2.5, update_precisions=True,
+                   normalize_dictionary=True, seed=0)
+    model.fit_reconstruct(img, mask)
+    assert model.gamma_d_ == pytest.approx(2.5)
+
+
 def test_parameter_validation():
     with pytest.raises(ValueError):
         BPFAEM(K=0)
@@ -176,3 +221,80 @@ def test_zero_epochs_without_dictionary_errors_clearly():
     )
     rec = model.reconstruct(img)
     assert rec.shape == img.shape and np.all(np.isfinite(rec))
+
+
+def test_fit_nan_entry_masked_observed_equals_unobserved():
+    # Regression: fit()/reconstruct() treated a NaN entry whose mask
+    # said True as an observed 0, unlike partial_fit/sparse_code
+    # (which treat non-finite entries as unobserved).
+    rng = np.random.default_rng(0)
+    img = rng.normal(100, 20, size=(16, 16))
+    img[5, 5] = np.nan
+    mask_true = np.ones(img.shape, dtype=bool)
+    mask_false = mask_true.copy()
+    mask_false[5, 5] = False
+    m1 = BPFAEM(K=8, patch_size=4, batch_size=64, n_epochs=1, seed=0)
+    m1.fit(img, mask_true)
+    m2 = BPFAEM(K=8, patch_size=4, batch_size=64, n_epochs=1, seed=0)
+    m2.fit(img, mask_false)
+    np.testing.assert_allclose(m1.dictionary_, m2.dictionary_)
+    assert m1.data_scale_ == pytest.approx(m2.data_scale_)
+
+
+def test_partial_fit_first_batch_nan_does_not_poison_scale():
+    # Regression: a NaN marked observed in the first batch made the
+    # RMS NaN, silently locking data_scale_ to 1.0.
+    rng = np.random.default_rng(0)
+    X = rng.normal(100, 20, size=(16, 64))
+    X[0, 0] = np.nan
+    model = BPFAEM(K=8, patch_size=4, batch_size=16, seed=0)
+    model.partial_fit(X, np.ones_like(X, dtype=bool))
+    expected = float(np.sqrt(np.mean(X[np.isfinite(X)] ** 2)))
+    assert model.data_scale_ == pytest.approx(expected)
+
+
+def test_partial_fit_empty_batch_does_not_mutate_state():
+    # Regression: _ensure_state ran before batch validation, so a
+    # rejected empty batch still initialised dictionary_/scale.
+    model = BPFAEM(K=8, seed=0)
+    with pytest.raises(ValueError, match="at least one patch"):
+        model.partial_fit(np.empty((0, 64)))
+    assert model.dictionary_ is None
+    assert model.data_scale_ is None
+    assert model.t_ == 0
+
+
+def test_sparse_code_batch_rejects_nonfinite_dictionary_and_beta():
+    from bpfa_em.model import sparse_code_batch
+
+    rng = np.random.default_rng(0)
+    D = rng.standard_normal((16, 4))
+    X = rng.standard_normal((2, 16))
+    M = np.ones_like(X, dtype=bool)
+    a = b = np.full(4, 2.0)
+    D_nan = D.copy()
+    D_nan[0, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        sparse_code_batch(X, M, D_nan, a, b, gamma_w=1.0, sigma2=0.1)
+    with pytest.raises(ValueError, match="finite"):
+        sparse_code_batch(X, M, D, np.array([np.nan, 2, 2, 2.0]), b,
+                          gamma_w=1.0, sigma2=0.1)
+    with pytest.raises(ValueError, match="finite"):
+        sparse_code_batch(X, M, D, np.array([np.inf, 2, 2, 2.0]), b,
+                          gamma_w=1.0, sigma2=0.1)
+
+
+def test_overridden_parameters_are_still_validated():
+    # sigma/gamma must be validated even when gamma_eps/pi0 override them.
+    with pytest.raises(ValueError):
+        BPFAEM(sigma=-1, gamma_eps=100.0)
+    with pytest.raises(ValueError):
+        BPFAEM(pi0=0.1, gamma=-5)
+
+
+def test_partial_fit_batch_larger_than_stored_total_rejected():
+    rng = np.random.default_rng(0)
+    model = BPFAEM(K=8, seed=0)
+    model.partial_fit(rng.normal(size=(4, 16)), n_total_patches=4)
+    with pytest.raises(ValueError, match="n_total_patches"):
+        model.partial_fit(rng.normal(size=(8, 16)))

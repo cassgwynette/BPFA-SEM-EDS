@@ -20,7 +20,8 @@ all channels):
 
     w_k  ~ N(0, gamma_d^{-1} I)        # dictionary atoms d_k; Sertoglu eta
     pi_k ~ Beta(alpha*gamma/K, alpha*(1-gamma/K))   # beta process
-    u    ~ N(0, gamma_w^{-1} I)        # patch weights;  Sertoglu c (lambda)
+    u_A  ~ N(0, gamma_w^{-1} I_A)      # active patch weights (Sertoglu c,
+                                       # lambda); inactive weights are 0
     z_k  ~ Bernoulli(pi_k)             # atom on/off switches
     x    ~ N(D Z u, sigma^2 I)         # Z = diag(z);   gamma_eps = sigma^{-2}
 
@@ -91,9 +92,20 @@ Deviations / choices relative to the sources (documented deliberately)
   (Sertoglu takes ``sigma^2`` from an external noise estimator).
   Thesis §3.2.4.3 refers to updating them "according to [147]" but
   [147] (Sertoglu) fixes them; ``update_precisions=True`` therefore
-  applies the natural complete-data M-step estimates (observed-data
-  residual, weight second moment, dictionary Frobenius second
-  moment), blended with the same ``rho_t``.  Off by default.
+  applies complete-data M-step estimates, blended with the same
+  ``rho_t`` but in log-space (geometric blending, so multiplicative
+  errors correct symmetrically):
+  ``sigma^2`` from the expected observed residual
+  ``||x_o - D_o mu||^2 + tr(D_{A,o} Sigma_A D_{A,o}^T)``;
+  ``gamma_w`` from the *active* weights' second moment
+  ``sum_i E||u_{A_i}||^2 / sum_i |A_i|`` (inactive weights are 0 in
+  this formulation — including a prior-echo term for them would make
+  the estimate a near-no-op anchored at the initial value);
+  ``gamma_d`` from the stored dictionary's entry variance — only
+  when ``normalize_dictionary=False`` (with column normalisation on,
+  the stored entry variance is identically ``1/n`` and ``gamma_d``
+  is redundant, so it is frozen; its posterior-covariance term is
+  ignored either way).  Off by default.
 * ``q(pi_k)`` is initialised with ``pi_init_counts`` pseudo-patches
   at the prior rate ``pi0``.  Initialising from the prior alone
   (``a = alpha*pi0 ~ 0.01``) makes ``digamma(a)-digamma(b)`` so
@@ -116,6 +128,8 @@ from scipy.special import digamma
 
 from .patches import (
     PatchGrid,
+    _as_bool_mask,
+    _as_float64,
     _as_int,
     _as_patch_size,
     as_cube,
@@ -133,18 +147,37 @@ __all__ = [
 ]
 
 
-def _positive_float(value, name: str) -> float:
-    if isinstance(value, bool):
+def _finite_float(value, name: str) -> float:
+    """``value`` as a finite float, rejecting bools/strings/NaN/inf."""
+    if isinstance(value, (bool, np.bool_)):
         raise TypeError(f"{name} must be a number, got bool.")
+    if isinstance(value, (str, bytes)):
+        raise TypeError(f"{name} must be a number, got {type(value).__name__}.")
     out = float(value)
-    if not math.isfinite(out) or out <= 0:
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite, got {value!r}.")
+    return out
+
+
+def _positive_float(value, name: str) -> float:
+    out = _finite_float(value, name)
+    if out <= 0:
         raise ValueError(f"{name} must be positive and finite, got {value!r}.")
     return out
 
 
+def _as_bool_flag(value, name: str) -> bool:
+    """Validate a boolean flag (bool or 0/1 int; strings are rejected)."""
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)) and value in (0, 1):
+        return bool(value)
+    raise TypeError(f"{name} must be a bool, got {value!r}.")
+
+
 def _check_batch(X, M, n_expected: int | None = None):
     """Validate a patch batch; return ``(X_float64, M_bool)``."""
-    X = np.asarray(X, dtype=np.float64)
+    X = _as_float64(X, "X")
     if X.ndim != 2:
         raise ValueError(f"patch batch must be 2-D (B, n), got shape {X.shape}.")
     if X.shape[0] < 1:
@@ -156,7 +189,7 @@ def _check_batch(X, M, n_expected: int | None = None):
     if M is None:
         M = np.isfinite(X)
     else:
-        M = np.asarray(M, dtype=bool)
+        M = _as_bool_mask(M)
         if M.shape != X.shape:
             raise ValueError(f"mask shape {M.shape} != patch batch shape {X.shape}.")
     X = np.where(M, X, 0.0)
@@ -212,15 +245,26 @@ def sparse_code_batch(
     still-active patch has the same support size at the start of
     each round, so batched solves give each patch's Eq. 12 scores.
     """
-    D = np.asarray(D, dtype=np.float64)
+    D = _as_float64(D, "D")
     if D.ndim != 2:
         raise ValueError(f"D must be 2-D (n, K), got shape {D.shape}.")
+    if not np.all(np.isfinite(D)):
+        raise ValueError("dictionary entries must be finite.")
     n, K = D.shape
+    if n < 1 or K < 1:
+        raise ValueError(
+            f"D must have at least one row and one atom, got shape {D.shape}."
+        )
     X, M = _check_batch(X, M, n_expected=n)
-    a = np.asarray(a, dtype=np.float64)
-    b = np.asarray(b, dtype=np.float64)
+    a = _as_float64(a, "a")
+    b = _as_float64(b, "b")
     if a.shape != (K,) or b.shape != (K,):
         raise ValueError(f"a/b must have shape ({K},), got {a.shape} / {b.shape}.")
+    # NaN/inf must be rejected explicitly: a <= 0 is False for NaN, and
+    # a single non-finite digamma term would poison argmax for the
+    # whole batch (silently empty supports).
+    if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
+        raise ValueError("Beta parameters a, b must be finite.")
     if np.any(a <= 0) or np.any(b <= 0):
         raise ValueError("Beta parameters a, b must be positive.")
     gamma_w = _positive_float(gamma_w, "gamma_w")
@@ -241,8 +285,12 @@ def sparse_code_batch(
     g = Xm @ D  # (B, K) D_o^T x_o per patch
 
     # Masked Gram matrices G_b = D_{o_b}^T D_{o_b}, shape (B, K, K).
+    # NOTE: G itself is (B, K, K) float64 — 64 MB at the defaults
+    # (B=512, K=128), ~1 GB at K=512. Keep the full-mask case as a
+    # broadcast view (no copy); all uses below are read-only advanced
+    # indexing, which materialises only the small blocks it touches.
     if np.all(M):
-        G = np.broadcast_to(D.T @ D, (B, K, K)).copy()
+        G = np.broadcast_to(D.T @ D, (B, K, K))
     else:
         G = np.empty((B, K, K), dtype=np.float64)
         # Chunk the batch so the (chunk, n, K) workspace stays bounded.
@@ -385,10 +433,6 @@ class BPFAEMResult:
     data_scale: float
     history: list = field(default_factory=list)
 
-    @property
-    def pi_mean(self) -> np.ndarray:
-        return self.model.pi_mean_
-
 
 class BPFAEM:
     """Online BPFA-EM dictionary learning with mini-batch updates.
@@ -433,7 +477,11 @@ class BPFAEM:
         (thesis §3.2.4.2; default) or not (pure Sertoglu Eq. 19).
     update_precisions:
         Also update ``gamma_d/gamma_w/gamma_eps`` by their
-        complete-data M-step estimates (see module docstring).
+        complete-data M-step estimates, log-blended by ``rho_t``
+        (see module docstring): ``gamma_eps`` from the expected
+        observed residual, ``gamma_w`` from active weights only,
+        ``gamma_d`` from the stored dictionary (frozen while
+        ``normalize_dictionary=True``, where it is redundant).
     pi_init_counts:
         Pseudo-patches at rate ``pi0`` used to initialise
         ``q(pi_k)``; ``None`` (default) uses ``batch_size``.
@@ -502,8 +550,11 @@ class BPFAEM:
             raise ValueError("step must be >= 1.")
         self.alpha = _positive_float(alpha, "alpha")
         if pi0 is not None:
-            pi0 = float(pi0)
-            if not math.isfinite(pi0) or not 0.0 < pi0 < 1.0:
+            # Validate gamma even though pi0 overrides it, so an
+            # invalid explicit gamma is not silently ignored.
+            _positive_float(gamma, "gamma")
+            pi0 = _finite_float(pi0, "pi0")
+            if not 0.0 < pi0 < 1.0:
                 raise ValueError(f"pi0 must be in (0, 1), got {pi0!r}.")
             self.gamma = self.K * pi0
         else:
@@ -515,22 +566,32 @@ class BPFAEM:
                 )
         self.pi0 = self.gamma / self.K
         if gamma_eps is not None:
+            # Validate sigma even though gamma_eps overrides it.
+            _positive_float(sigma, "sigma")
             self.sigma2_ = 1.0 / _positive_float(gamma_eps, "gamma_eps")
         else:
             self.sigma2_ = _positive_float(sigma, "sigma") ** 2
+        # sigma**2 can still underflow to 0 (sigma=1e-200) or overflow
+        # to inf (sigma=1e200) even though sigma itself is valid;
+        # reject here instead of failing later inside sparse coding.
+        if not math.isfinite(self.sigma2_) or self.sigma2_ <= 0:
+            raise ValueError(
+                "sigma/gamma_eps imply a zero or non-finite sigma^2 "
+                f"({self.sigma2_!r}); choose sigma in a moderate range."
+            )
         self.gamma_w_ = _positive_float(gamma_w, "gamma_w")
         self.gamma_d_ = _positive_float(gamma_d, "gamma_d")
         if schedule not in ("power", "constant"):
             raise ValueError(f'schedule must be "power" or "constant", got {schedule!r}.')
         self.schedule = schedule
-        self.rho0 = float(rho0)
-        if not math.isfinite(self.rho0) or not 0.0 < self.rho0 <= 1.0:
+        self.rho0 = _finite_float(rho0, "rho0")
+        if not 0.0 < self.rho0 <= 1.0:
             raise ValueError(f"rho0 must be in (0, 1], got {rho0!r}.")
-        self.t0 = float(t0)
-        if not math.isfinite(self.t0) or self.t0 < 0:
+        self.t0 = _finite_float(t0, "t0")
+        if self.t0 < 0:
             raise ValueError(f"t0 must be >= 0, got {t0!r}.")
-        self.kappa = float(kappa)
-        if not math.isfinite(self.kappa) or not 0.5 < self.kappa <= 1.0:
+        self.kappa = _finite_float(kappa, "kappa")
+        if not 0.5 < self.kappa <= 1.0:
             raise ValueError(
                 f"kappa must be in (0.5, 1] (Sertoglu §3.2.2), got {kappa!r}."
             )
@@ -542,8 +603,10 @@ class BPFAEM:
             if not 1 <= max_atoms <= self.K:
                 raise ValueError(f"max_atoms must be in [1, {self.K}].")
         self.max_atoms = max_atoms
-        self.normalize_dictionary = bool(normalize_dictionary)
-        self.update_precisions = bool(update_precisions)
+        self.normalize_dictionary = _as_bool_flag(
+            normalize_dictionary, "normalize_dictionary")
+        self.update_precisions = _as_bool_flag(
+            update_precisions, "update_precisions")
         if pi_init_counts is not None:
             pi_init_counts = _as_int(pi_init_counts, "pi_init_counts")
             if pi_init_counts < 0:
@@ -555,7 +618,7 @@ class BPFAEM:
         if data_scale is not None:
             data_scale = _positive_float(data_scale, "data_scale")
         self._data_scale_param = data_scale
-        self.verbose = bool(verbose)
+        self.verbose = _as_bool_flag(verbose, "verbose")
         self.rng = seed if isinstance(seed, np.random.Generator) else np.random.default_rng(seed)
 
         # Learned state (set on first use).
@@ -568,7 +631,7 @@ class BPFAEM:
         self._n_total = None
         self._grid: PatchGrid | None = None
         if dictionary is not None:
-            D = np.asarray(dictionary, dtype=np.float64)
+            D = _as_float64(dictionary, "dictionary")
             if D.ndim != 2 or D.shape[1] != self.K:
                 raise ValueError(
                     f"dictionary must have shape (n, {self.K}), got {D.shape}."
@@ -599,10 +662,6 @@ class BPFAEM:
     def sigma_(self) -> float:
         return math.sqrt(self.sigma2_)
 
-    @property
-    def gamma_eps_(self) -> float:
-        return 1.0 / self.sigma2_
-
     def _rho(self, t: int) -> float:
         """Learning rate for update number ``t`` (1-based)."""
         if self.schedule == "constant":
@@ -628,8 +687,21 @@ class BPFAEM:
             if self._data_scale_param is not None:
                 self.data_scale_ = self._data_scale_param
             elif X_first is not None:
-                obs = np.asarray(X_first)[np.asarray(M_first, dtype=bool)] if M_first is not None else np.asarray(X_first).ravel()
-                rms = float(np.sqrt(np.mean(np.asarray(obs, dtype=np.float64) ** 2))) if obs.size else 0.0
+                obs = np.asarray(X_first)[_as_bool_mask(M_first)] if M_first is not None else np.asarray(X_first).ravel()
+                # Non-finite entries marked observed must not poison
+                # the RMS (NaN would silently fall back to scale 1.0).
+                obs = _as_float64(obs[np.isfinite(obs)], "observed entries")
+                if obs.size:
+                    # Max-abs-scaled RMS: squaring raw entries overflows
+                    # to inf for |x| ~ 1e200, silently locking the
+                    # scale at inf (scaled data all becomes 0).
+                    amax = float(np.max(np.abs(obs)))
+                    rms = (
+                        amax * float(np.sqrt(np.mean((obs / amax) ** 2)))
+                        if amax > 0 else 0.0
+                    )
+                else:
+                    rms = 0.0
                 self.data_scale_ = rms if rms > 0 else 1.0
             else:
                 self.data_scale_ = 1.0
@@ -637,14 +709,11 @@ class BPFAEM:
         self._init_pi(pseudo=int(pseudo))
         if self.init == "patches" and X_first is not None:
             Xs = np.asarray(X_first, dtype=np.float64) / self.data_scale_
-            Ms = np.asarray(M_first, dtype=bool) if M_first is not None else np.isfinite(Xs)
+            Ms = (_as_bool_mask(M_first) & np.isfinite(Xs)) if M_first is not None else np.isfinite(Xs)
             take = min(self.K, Xs.shape[0])
             idx = self.rng.choice(Xs.shape[0], size=take, replace=False)
-            # Prefer patches with the most observed entries.
-            counts = Ms.sum(axis=1)
-            order = idx[np.argsort(counts[idx])[::-1]]
             D = np.zeros((n, self.K), dtype=np.float64)
-            D[:, :take] = np.where(Ms[order], Xs[order], 0.0).T
+            D[:, :take] = np.where(Ms[idx], Xs[idx], 0.0).T
             if take < self.K:
                 D[:, take:] = self.rng.standard_normal((n, self.K - take)) * 0.1
         else:
@@ -680,13 +749,21 @@ class BPFAEM:
         epoch:
             Optional epoch label recorded in ``history_``.
         """
-        X_raw = np.asarray(X, dtype=np.float64)
+        X_raw = _as_float64(X, "X")
         if X_raw.ndim != 2:
             raise ValueError(f"X must be 2-D (B, n), got shape {X_raw.shape}.")
-        M_raw = np.isfinite(X_raw) if M is None else np.asarray(M, dtype=bool)
+        if X_raw.shape[0] < 1:
+            # Validate before _ensure_state so a rejected batch does
+            # not initialise (and lock in) dictionary/data_scale_ state.
+            raise ValueError("patch batch must contain at least one patch.")
+        M_raw = np.isfinite(X_raw) if M is None else _as_bool_mask(M)
         if M_raw.shape != X_raw.shape:
             raise ValueError(f"mask shape {M_raw.shape} != X shape {X_raw.shape}.")
         B, n = X_raw.shape
+        if n < 1:
+            # Before _n_total assignment/_ensure_state, for the same
+            # no-state-mutation reason as the empty-batch check above.
+            raise ValueError("patch batch must have patch length >= 1.")
         if n_total_patches is not None:
             n_total_patches = _as_int(n_total_patches, "n_total_patches")
             if n_total_patches < B:
@@ -695,6 +772,11 @@ class BPFAEM:
                 )
             self._n_total = n_total_patches
         N = self._n_total if self._n_total is not None else B
+        if B > N:
+            raise ValueError(
+                f"batch size ({B}) exceeds stored n_total_patches ({N}); "
+                "pass n_total_patches= for this dataset."
+            )
 
         self._ensure_state(n, X_raw, M_raw)
         Xs = np.where(M_raw, X_raw, 0.0) / self.data_scale_
@@ -732,7 +814,7 @@ class BPFAEM:
         self.b_ = (1.0 - rho) * self.b_ + rho * b_hat
 
         if self.update_precisions:
-            self._update_precisions(Xs, Ms, codes, rho, Dprop, D_old)
+            self._update_precisions(Xs, Ms, codes, rho, D_old, D_new)
 
         resid = np.where(Ms, Xs - codes.predictions, 0.0)
         n_obs = int(Ms.sum())
@@ -758,12 +840,30 @@ class BPFAEM:
             )
         return self
 
-    def _update_precisions(self, Xs, Ms, codes, rho, Dprop, D_old):
-        """Complete-data M-step precision estimates, ``rho``-blended (optional)."""
-        # gamma_eps^{-1}: expected observed residual variance.
+    def _update_precisions(self, Xs, Ms, codes, rho, D_old, D_new):
+        """Complete-data M-step precision estimates, log-``rho``-blended.
+
+        ``sigma2``: expected observed residual variance
+        ``||x_o - D_o mu||^2 + tr(D_{A,o} Sigma_A D_{A,o}^T)`` per
+        observed entry.  ``gamma_w``: active weights only,
+        ``(sum_i |A_i|) / (sum_i E||u_{A_i}||^2)`` — inactive weights
+        are identically 0 in this formulation, so adding their prior
+        variance ``(K-|A_i|)/gamma_w`` (as a full-K-vector model
+        would) would anchor the estimate at its initial value.
+        ``gamma_d``: ``1 / mean(D_new^2)`` over the *stored*
+        dictionary, and only when ``normalize_dictionary`` is off —
+        with unit-norm columns the stored entry variance is
+        identically ``1/n``, making ``gamma_d`` redundant (frozen).
+        All blends are geometric:
+        ``theta <- theta^(1-rho) * theta_hat^rho``.
+        """
+        def _blend(theta: float, hat: float) -> float:
+            return math.exp((1.0 - rho) * math.log(theta) + rho * math.log(hat))
+
         resid2 = 0.0
         n_obs = 0
         w_second = 0.0
+        n_active = 0
         for i in range(Xs.shape[0]):
             supp = codes.supports[i]
             obs = Ms[i]
@@ -773,23 +873,21 @@ class BPFAEM:
             if supp.size:
                 Do = D_old[obs][:, supp]
                 resid2 += float(np.sum(codes.covariances[i] * (Do.T @ Do)))
-                tr_full = float(np.trace(codes.covariances[i])) + (
-                    self.K - supp.size
-                ) / self.gamma_w_
-            else:
-                tr_full = self.K / self.gamma_w_
-            w_second += float(codes.weights[i] @ codes.weights[i]) + tr_full
+                w_second += float(codes.weights[i] @ codes.weights[i]) + float(
+                    np.trace(codes.covariances[i])
+                )
+                n_active += int(supp.size)
         if n_obs:
             var_eps = resid2 / n_obs
             if var_eps > 0:
-                self.sigma2_ = (1 - rho) * self.sigma2_ + rho * var_eps
-        B = Xs.shape[0]
-        var_w = w_second / max(1, B * self.K)
-        if var_w > 0:
-            self.gamma_w_ = (1 - rho) * self.gamma_w_ + rho * (1.0 / var_w)
-        var_d = float(np.sum(Dprop ** 2)) / max(1, Dprop.size)
-        if var_d > 0:
-            self.gamma_d_ = (1 - rho) * self.gamma_d_ + rho * (1.0 / var_d)
+                self.sigma2_ = _blend(self.sigma2_, var_eps)
+        if n_active and w_second > 0:
+            # Active-only second moment per active weight.
+            self.gamma_w_ = _blend(self.gamma_w_, n_active / w_second)
+        if not self.normalize_dictionary:
+            var_d = float(np.mean(D_new ** 2)) if D_new.size else 0.0
+            if var_d > 0:
+                self.gamma_d_ = _blend(self.gamma_d_, 1.0 / var_d)
 
     # -- coding (no learning) ----------------------------------------------
     def sparse_code(self, X, M=None) -> SparseCodeResult:
@@ -802,7 +900,7 @@ class BPFAEM:
         treated as unobserved, as in :meth:`partial_fit`, even if
         ``M`` marks them observed.
         """
-        X_raw = np.asarray(X, dtype=np.float64)
+        X_raw = _as_float64(X, "X")
         if X_raw.ndim != 2:
             raise ValueError(f"X must be 2-D (B, n), got shape {X_raw.shape}.")
         if self.dictionary_ is None:
@@ -810,7 +908,7 @@ class BPFAEM:
                 "model is not initialised; call partial_fit/fit first "
                 "or pass dictionary= to the constructor."
             )
-        M_raw = np.isfinite(X_raw) if M is None else np.asarray(M, dtype=bool)
+        M_raw = np.isfinite(X_raw) if M is None else _as_bool_mask(M)
         if M_raw.shape != X_raw.shape:
             raise ValueError(
                 f"mask shape {M_raw.shape} != X shape {X_raw.shape}."
@@ -858,20 +956,30 @@ class BPFAEM:
         (finite = observed), ``(H, W)`` (shared over channels) or
         ``(H, W, C)`` boolean.  No reconstruction is produced.
         """
-        data3, _ = as_cube(np.asarray(data, dtype=np.float64))
+        # batch_size/n_epochs are public attributes that may have
+        # been mutated since construction; re-validate here so a
+        # mutated 0/float fails clearly instead of as a range() error
+        # (or, for negative values, a silently empty loop).
+        batch_size = _as_int(self.batch_size, "batch_size")
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
+        n_epochs = _as_int(self.n_epochs, "n_epochs")
+        if n_epochs < 0:
+            raise ValueError(f"n_epochs must be >= 0, got {n_epochs}.")
+        data3, _ = as_cube(_as_float64(data, "data"))
         mask3 = as_mask(mask, data3.shape, data3)
         data3 = np.where(np.isfinite(data3), data3, 0.0)
         grid = self._grid_for(data3.shape[:2], data3.shape[2])
         self._grid = grid
         n_patches = grid.n_patches
-        for epoch in range(1, self.n_epochs + 1):
+        for epoch in range(1, n_epochs + 1):
             if self.sampling == "permutation":
                 order = self.rng.permutation(n_patches)
-                batches = [order[s:s + self.batch_size]
-                           for s in range(0, n_patches, self.batch_size)]
+                batches = [order[s:s + batch_size]
+                           for s in range(0, n_patches, batch_size)]
             else:  # random with replacement, thesis §3.2.1.1 on-the-fly
-                n_batches = math.ceil(n_patches / self.batch_size)
-                batches = [self.rng.integers(0, n_patches, size=self.batch_size)
+                n_batches = math.ceil(n_patches / batch_size)
+                batches = [self.rng.integers(0, n_patches, size=batch_size)
                            for _ in range(n_batches)]
             for indices in batches:
                 Xb, Mb = unwrap_batch(data3, mask3, grid, indices)
@@ -885,7 +993,10 @@ class BPFAEM:
         (with ``n_epochs``).  The output has the input's shape and
         units; input shape ``(H, W)`` stays 2-D.
         """
-        raw = np.asarray(data, dtype=np.float64)
+        batch_size = _as_int(self.batch_size, "batch_size")
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
+        raw = _as_float64(data, "data")
         data3, was_2d = as_cube(raw)
         mask3 = as_mask(mask, data3.shape, data3)
         data3 = np.where(np.isfinite(data3), data3, 0.0)
@@ -904,16 +1015,19 @@ class BPFAEM:
                     "or pass dictionary= to the constructor."
                 )
         oy_all, ox_all = grid.all_origins()
-        acc_chunks = []
-        for s in range(0, grid.n_patches, self.batch_size):
-            indices = np.arange(s, min(s + self.batch_size, grid.n_patches))
-            Xb, Mb = unwrap_batch(data3, mask3, grid, indices)
-            codes = self.sparse_code(Xb, Mb)  # handles internal scaling
-            acc_chunks.append((codes.predictions, oy_all[indices], ox_all[indices]))
         recon3 = np.zeros(data3.shape, dtype=np.float64)
         counts = np.zeros(data3.shape[:2], dtype=np.int64)
-        for pred, oy, ox in acc_chunks:
-            folded, cnt = fold_patches(pred, oy, ox, grid)
+        for s in range(0, grid.n_patches, batch_size):
+            indices = np.arange(s, min(s + batch_size, grid.n_patches))
+            Xb, Mb = unwrap_batch(data3, mask3, grid, indices)
+            codes = self.sparse_code(Xb, Mb)  # handles internal scaling
+            # Fold each chunk immediately: retaining every chunk's
+            # predictions until the end would materialise
+            # n_patches * patch_len floats (64x the data at step=1,
+            # patch 8) and defeat the point of batching.
+            folded, cnt = fold_patches(
+                codes.predictions, oy_all[indices], ox_all[indices], grid
+            )
             recon3 += folded * cnt[:, :, None]
             counts += cnt
         nz = counts > 0

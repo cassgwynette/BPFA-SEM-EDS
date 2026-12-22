@@ -34,7 +34,13 @@ from .sparse_compare import (
     ssim,
 )
 
-__version__ = "0.1.0"
+try:
+    from importlib.metadata import PackageNotFoundError
+    from importlib.metadata import version as _pkg_version
+
+    __version__ = _pkg_version("bpfa-em")
+except PackageNotFoundError:  # not installed (source-tree import): fall back
+    __version__ = "0.1.0"
 
 __all__ = [
     "BPFAEM",

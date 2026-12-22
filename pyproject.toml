@@ -1,7 +1,7 @@
 [project]
 name = "compressed-imaging"
 version = "0.1.0"
-description = "Add your description here"
+description = "Compressed imaging workspace root (uv workspace; the importable package is bpfa-em in BPFA-EM/)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

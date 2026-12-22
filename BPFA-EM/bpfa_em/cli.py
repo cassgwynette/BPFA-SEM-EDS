@@ -24,7 +24,8 @@ import numpy as np
 
 from .io import h5oina_info, load_h5oina, load_image
 from .model import BPFAEM
-from .sparse_compare import _apply_crop, add_sparse_compare_args, crop_arg, psnr
+from .patches import apply_crop, crop_arg
+from .sparse_compare import add_sparse_compare_args, psnr
 from .sparse_compare import run as _sparse_compare_run
 
 
@@ -56,10 +57,6 @@ def _save_array(path: Path, arr: np.ndarray, extra: dict | None = None):
         )
 
 
-# Shared with bpfa_em.sparse_compare (sparse-compare --crop).
-_crop_arg = crop_arg
-
-
 def _effective_half_width(parser, value):
     """Validate ``--half-width`` and resolve its default (0.05 keV)."""
     if value is not None and (not np.isfinite(value) or value <= 0):
@@ -67,9 +64,8 @@ def _effective_half_width(parser, value):
     return 0.05 if value is None else value
 
 
-def _add_reconstruct_args(p: argparse.ArgumentParser):
-    p.add_argument("input", help="image (TIFF/PNG/...) or .h5oina file")
-    p.add_argument("--output", required=True, help="output .npy/.npz/.tiff path")
+def _add_eds_selection_args(p: argparse.ArgumentParser):
+    """EDS extraction flags shared by ``extract`` and ``reconstruct``."""
     p.add_argument("--elements", nargs="+", default=None,
                    help="EDS elements (h5oina only), e.g. C O Si Al or Fe:L")
     p.add_argument("--channels", nargs="+", type=int, default=None,
@@ -78,8 +74,14 @@ def _add_reconstruct_args(p: argparse.ArgumentParser):
     # rejected on image input; effective default 0.05 resolved in main().
     p.add_argument("--half-width", type=float, default=None,
                    help="element window half-width in keV (h5oina only; default 0.05)")
-    p.add_argument("--crop", type=_crop_arg, default=None,
+    p.add_argument("--crop", type=crop_arg, default=None,
                    help="int square crop, or y0,y1,x0,x1")
+
+
+def _add_reconstruct_args(p: argparse.ArgumentParser):
+    p.add_argument("input", help="image (TIFF/PNG/...) or .h5oina file")
+    p.add_argument("--output", required=True, help="output .npy/.npz/.tiff path")
+    _add_eds_selection_args(p)
     p.add_argument("--mask-frac", type=float, default=None,
                    help="observed fraction for a random spatial mask, e.g. 0.25")
     p.add_argument("--patch-size", type=int, default=8)
@@ -114,7 +116,7 @@ def _cmd_extract(args, parser, input_path: Path) -> int:
             parser.error(
                 "--elements/--channels/--half-width are only valid for .h5oina input"
             )
-        arr = _apply_crop(load_image(input_path), args.crop)
+        arr = apply_crop(load_image(input_path), args.crop)
         print(f"image {arr.shape}")
     _save_array(Path(args.output), arr, extra or None)
     print(f"saved {args.output}")
@@ -153,9 +155,13 @@ def _cmd_reconstruct(args, parser, input_path: Path) -> int:
             parser.error(
                 "--elements/--channels/--half-width are only valid for .h5oina input"
             )
-        data = _apply_crop(load_image(input_path).astype(np.float64), args.crop)
+        data = apply_crop(load_image(input_path).astype(np.float64), args.crop)
         cube = None
     print(f"loaded {data.shape} from {input_path}", flush=True)
+    if args.patch_size > min(data.shape[0], data.shape[1]):
+        parser.error(
+            f"--patch-size {args.patch_size} exceeds image dimensions {data.shape[:2]}"
+        )
 
     mask = None
     if args.mask_frac is not None:
@@ -203,12 +209,7 @@ def main(argv=None) -> int:
     p_extract = sub.add_parser("extract", help="extract a data cube/array to .npy/.npz")
     p_extract.add_argument("input")
     p_extract.add_argument("--output", required=True)
-    p_extract.add_argument("--elements", nargs="+", default=None)
-    p_extract.add_argument("--channels", nargs="+", type=int, default=None)
-    p_extract.add_argument("--half-width", type=float, default=None,
-                           help="element window half-width in keV (h5oina only; default 0.05)")
-    p_extract.add_argument("--crop", type=_crop_arg, default=None,
-                           help="int square crop, or y0,y1,x0,x1")
+    _add_eds_selection_args(p_extract)
 
     p_rec = sub.add_parser("reconstruct", help="BPFA-EM reconstruct (inpaint) a file")
     _add_reconstruct_args(p_rec)

@@ -131,6 +131,33 @@ def test_cli_reconstruct_npy_warns_extra_not_saved(tmp_path, capsys):
     assert np.load(out).shape == (24, 24)
 
 
+def test_cli_reconstruct_patch_larger_than_image_is_parser_error(tmp_path):
+    # A patch bigger than the image is a parser error (exit 2),
+    # not a PatchGrid traceback.
+    p = tmp_path / "img.npy"
+    np.save(p, np.zeros((16, 16), dtype=np.float32))
+    with pytest.raises(SystemExit) as excinfo:
+        main(["reconstruct", str(p), "--output", str(tmp_path / "o.npy"),
+              "--patch-size", "32"])
+    assert excinfo.value.code == 2
+
+
+def test_cli_sparse_compare_slice_and_page_rejected_on_wrong_input(tmp_path):
+    p = tmp_path / "img.npy"
+    np.save(p, np.zeros((16, 16), dtype=np.float32) + 100)
+    with pytest.raises(SystemExit) as excinfo:
+        main(["sparse-compare", str(p), "--slice", "2",
+              "--output", str(tmp_path / "f.png")])
+    assert excinfo.value.code == 2
+
+    hp = tmp_path / "m.h5oina"
+    make_h5oina(hp)
+    with pytest.raises(SystemExit) as excinfo:
+        main(["sparse-compare", str(hp), "--page", "1", "--elements", "Si",
+              "--output", str(tmp_path / "f2.png")])
+    assert excinfo.value.code == 2
+
+
 def test_cli_extract_h5oina(tmp_path):
     p = tmp_path / "m.h5oina"
     make_h5oina(p)

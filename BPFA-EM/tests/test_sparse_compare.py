@@ -6,14 +6,13 @@ import numpy as np
 import pytest
 from bpfa_em import make_random_mask, psnr, run_sparse_sampling_sweep, ssim
 from bpfa_em.cli import main as cli_main
+from bpfa_em.patches import apply_crop, crop_arg, crop_box
 from bpfa_em.sparse_compare import (
     DEFAULT_FRACTIONS,
-    _apply_crop,
-    _crop_box,
     _crop_electron_like,
     build_parser,
-    crop_arg,
     integrate_maps_from_cube,
+    make_eds_figure,
     make_image_figure,
 )
 from test_h5oina import make_h5oina
@@ -113,16 +112,16 @@ def test_crop_arg_and_box_validation():
             crop_arg(bad)
 
     # Oversized stops clip; negative/empty/out-of-range crops error.
-    assert _crop_box(999, 10, 12) == ((0, 10), (0, 12))
-    assert _crop_box(((2, 9999), (3, 9999)), 10, 12) == ((2, 10), (3, 12))
+    assert crop_box(999, 10, 12) == ((0, 10), (0, 12))
+    assert crop_box(((2, 9999), (3, 9999)), 10, 12) == ((2, 10), (3, 12))
     for bad in (-5, 0, ((-1, 5), (0, 5)), ((0, 5), (3, 3)),
                 ((20, 30), (0, 5)), True, ((0.5, 5), (0, 5))):
         with pytest.raises(ValueError):
-            _crop_box(bad, 10, 12)
+            crop_box(bad, 10, 12)
     # Regression: crop=-5 must not slice 0:-5 off the image.
-    assert _apply_crop(np.zeros((20, 20)), 999).shape == (20, 20)
+    assert apply_crop(np.zeros((20, 20)), 999).shape == (20, 20)
     with pytest.raises(ValueError):
-        _apply_crop(np.zeros((20, 20)), -5)
+        apply_crop(np.zeros((20, 20)), -5)
 
 
 def test_integrate_maps_from_cube_scalar_and_list():
@@ -189,7 +188,7 @@ def test_cli_sparse_compare_image(tmp_path, capsys):
     assert arrays.exists()
     with np.load(arrays) as z:
         assert z["orig"].shape == (32, 32)
-        assert "rec_0.10" in z and "sparse_0.30" in z
+        assert "rec_0.1" in z and "sparse_0.3" in z
 
 
 def test_cli_sparse_compare_h5oina(tmp_path, capsys):
@@ -212,3 +211,62 @@ def test_cli_sparse_compare_h5oina(tmp_path, capsys):
     metric = pf["elements"]["Si"]["reconstruction"]
     assert np.isfinite(metric["psnr"]) and np.isfinite(metric["ssim"])
     assert "Si" in capsys.readouterr().out
+
+
+def test_ssim_data_range_validation():
+    # ssim must reject an explicit bad data_range like psnr does,
+    # instead of returning a binary 0.0/1.0.
+    ref = np.ones((8, 8))
+    with pytest.raises(ValueError, match="data_range"):
+        ssim(ref, np.zeros((8, 8)), data_range=0)
+    with pytest.raises(ValueError, match="data_range"):
+        ssim(ref, ref, data_range=-1)
+
+
+def test_make_random_mask_tiny_fraction_at_least_one():
+    # round(0.02 * 16) == 0 would give an all-unobserved mask; exact
+    # modes must still observe at least one pixel.
+    mask = make_random_mask((4, 4), 0.02, "spatial", 0)
+    assert int(mask.sum()) == 1
+
+
+def test_make_eds_figure_empty_elements(tmp_path):
+    with pytest.raises(ValueError, match="at least one element"):
+        make_eds_figure({}, [], [], tmp_path / "x.png", title="x")
+
+
+def test_cli_sparse_compare_half_width_applies_to_maps(tmp_path):
+    # Regression: --half-width widened extraction but the integration
+    # windows silently stayed at the 0.05 keV default.
+    from bpfa_em.elements import channel_windows
+    from test_h5oina import NCHAN, START_EV, WIDTH_EV
+
+    p = tmp_path / "m.h5oina"
+    make_h5oina(p)
+    fig = tmp_path / "eds.png"
+    rc = cli_main([
+        "sparse-compare", str(p), "--elements", "Si",
+        "--half-width", "0.2", "--fractions", "0.3",
+        "--patch-size", "4", "--step", "2", "--K", "16", "--epochs", "1",
+        "--batch-size", "64", "--output", str(fig),
+    ])
+    assert rc == 0
+    summary = json.loads((tmp_path / "m_sparse_sampling_summary.json").read_text())
+    wide = channel_windows(start_kev=START_EV / 1000, width_kev=WIDTH_EV / 1000,
+                           n_channels=NCHAN, tokens=["Si"], half_width_kev=0.2)
+    assert len(summary["windows_cube_positions"]["Si"]) == len(wide["Si"])
+
+
+def test_cli_sparse_compare_array_keys_distinct_for_close_fractions(tmp_path):
+    # Regression: :.2f keys made 0.099 and 0.10 collide ("rec_0.10").
+    p = tmp_path / "img.npy"
+    np.save(p, _synthetic_image())
+    fig = tmp_path / "fig.png"
+    rc = cli_main([
+        "sparse-compare", str(p), "--fractions", "0.099", "0.1",
+        "--patch-size", "4", "--step", "2", "--K", "16", "--epochs", "1",
+        "--batch-size", "64", "--output", str(fig), "--save-arrays",
+    ])
+    assert rc == 0
+    with np.load(tmp_path / "img_sparse_sampling_maps.npz") as z:
+        assert "rec_0.099" in z and "rec_0.1" in z

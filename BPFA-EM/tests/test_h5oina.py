@@ -347,3 +347,44 @@ def test_no_spectrum_no_window_integral_raises(tmp_path):
         load_h5oina(p)
     with pytest.raises(ValueError, match="neither a Spectrum dataset nor Window Integral"):
         load_h5oina(p, elements=["Si"])
+
+
+def test_empty_element_and_channel_selection_raises(tmp_path):
+    # Regression: elements=[]/channels=[] silently returned (..., 0) cubes.
+    p = tmp_path / "m.h5oina"
+    make_h5oina(p)
+    with pytest.raises(ValueError, match="at least one"):
+        load_h5oina(p, elements=[])
+    with pytest.raises(ValueError, match="empty channel selection"):
+        load_h5oina(p, channels=[])
+    pw = tmp_path / "w.h5oina"
+    make_h5oina(pw, with_spectrum=False)
+    with pytest.raises(ValueError, match="at least one"):
+        load_h5oina(pw, elements=[])
+
+
+def test_element_string_token_and_family_validation(tmp_path):
+    from bpfa_em.elements import element_energy
+
+    p = tmp_path / "m.h5oina"
+    make_h5oina(p)
+    # A bare string is one token, not an iterable of characters.
+    assert load_h5oina(p, elements="Si").shape == load_h5oina(p, elements=["Si"]).shape
+    w = channel_windows(start_kev=0.0, width_kev=0.01, n_channels=1000, tokens="Si")
+    assert w["Si"] == list(range(169, 179))
+    # Invalid explicit family must raise, not fall back to K energy.
+    with pytest.raises(ValueError, match="line family"):
+        element_energy("Fe", "M")
+    assert element_energy("Fe", "l") == element_energy("Fe", "L")
+
+
+def test_element_windows_without_start_kev_raises_valueerror():
+    # Regression: start_kev=None crashed with TypeError float(None).
+    cube = EDSCube(
+        data=np.ones((4, 4, 1), dtype=np.float32),
+        channel_indices=np.array([180]),
+        channel_width_kev=WIDTH_EV / 1000,
+        start_kev=None,
+    )
+    with pytest.raises(ValueError, match="no spectrum channel mapping"):
+        cube.element_windows(["Si"])

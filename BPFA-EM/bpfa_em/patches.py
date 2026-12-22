@@ -23,6 +23,7 @@ always covered).  Patch ``p = iy * Nj + ix`` has origin
 
 from __future__ import annotations
 
+import argparse
 import operator
 from dataclasses import dataclass
 
@@ -37,6 +38,22 @@ def _as_int(value, name: str) -> int:
         return operator.index(value)
     except TypeError:
         raise TypeError(f"{name} must be an integer, got {value!r}.") from None
+
+
+def _as_float64(value, name: str = "data") -> np.ndarray:
+    """Return ``value`` as a float64 array, rejecting complex input.
+
+    ``astype(np.float64)`` on complex data silently discards the
+    imaginary part (with only a ``ComplexWarning``), which corrupts
+    results instead of reporting the type error.  Other dtypes keep
+    NumPy's usual conversion (ints/bools/numeric strings convert).
+    """
+    arr = np.asarray(value)
+    if arr.dtype.kind == "c":
+        raise TypeError(
+            f"{name} must be real-valued, got complex dtype {arr.dtype}."
+        )
+    return arr.astype(np.float64, copy=False)
 
 
 def patch_origins(n: int, patch_size: int, step: int) -> np.ndarray:
@@ -133,11 +150,13 @@ class PatchGrid:
 
     @property
     def origins_y(self) -> np.ndarray:
-        return self._origins_y
+        # A copy: PatchGrid is frozen, and handing out the internal
+        # array would let callers corrupt the grid by mutating it.
+        return self._origins_y.copy()
 
     @property
     def origins_x(self) -> np.ndarray:
-        return self._origins_x
+        return self._origins_x.copy()
 
     @property
     def n_patches(self) -> int:
@@ -153,19 +172,6 @@ class PatchGrid:
         oy = np.repeat(self._origins_y, self._origins_x.size)
         ox = np.tile(self._origins_x, self._origins_y.size)
         return oy, ox
-
-    def coverage_counts(self) -> np.ndarray:
-        """Number of patches covering each voxel, shape ``(H, W, C)``-spatial.
-
-        Returns an ``(H, W)`` int array (the same count applies to
-        every channel, since patches span all channels).
-        """
-        counts = np.zeros(self.shape, dtype=np.int64)
-        oy, ox = self.all_origins()
-        ph, pw = self.patch_size
-        for pi in range(self.n_patches):
-            counts[oy[pi] : oy[pi] + ph, ox[pi] : ox[pi] + pw] += 1
-        return counts
 
 
 def unwrap_batch(
@@ -205,8 +211,10 @@ def unwrap_batch(
         raise ValueError(
             f"patch indices out of range [0, {grid.n_patches})."
         )
-    data = np.asarray(data)
-    mask = np.asarray(mask, dtype=bool)
+    data = _as_float64(data, "data")
+    # Strict like as_mask(): a float mask must not be coerced via
+    # astype(bool) (NaN would become True / observed).
+    mask = _as_bool_mask(mask)
     if data.shape != (grid.shape[0], grid.shape[1], grid.channels):
         raise ValueError(
             f"data shape {data.shape} does not match grid "
@@ -254,7 +262,7 @@ def fold_patches(
         predictions; 0 where no patch covers a voxel) and the
         per-voxel covering-patch ``counts`` of shape ``(H, W)``.
     """
-    predictions = np.asarray(predictions, dtype=np.float64)
+    predictions = _as_float64(predictions, "predictions")
     oy = np.asarray(oy)
     ox = np.asarray(ox)
     if predictions.ndim != 2 or predictions.shape[1] != grid.patch_len:
@@ -353,6 +361,69 @@ def crop_box(crop, ny: int, nx: int) -> tuple[tuple[int, int], tuple[int, int]]:
     return (y0, y1c), (x0, x1c)
 
 
+def crop_arg(text):
+    """``--crop`` value: int square size (>= 1), or ``y0,y1,x0,x1``.
+
+    Bounds are dimension-independent here (clipping to the actual
+    image happens in :func:`crop_box`); negative values and
+    empty/inverted ranges are rejected at parse time.  Lives here
+    (with :func:`crop_box`) so the CLI and the sparse-compare sweep
+    share one crop implementation.
+    """
+    if text is None:
+        return None
+    if isinstance(text, bool):
+        raise argparse.ArgumentTypeError(
+            "--crop must be an int (square top-left) or y0,y1,x0,x1."
+        )
+    if isinstance(text, (float, np.floating)):
+        # int(16.9) would silently truncate to 16.
+        raise argparse.ArgumentTypeError(
+            "--crop must be an int (square top-left) or y0,y1,x0,x1."
+        )
+    if isinstance(text, (int, np.integer)):
+        n = int(text)
+        if n < 1:
+            raise argparse.ArgumentTypeError(f"--crop size must be >= 1, got {n}.")
+        return n
+    try:
+        n = int(text)
+    except (TypeError, ValueError):
+        try:
+            parts = [int(v) for v in str(text).split(",")]
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                "--crop must be an int (square top-left) or y0,y1,x0,x1."
+            ) from None
+        if len(parts) != 4:
+            raise argparse.ArgumentTypeError(
+                "--crop must be an int (square top-left) or y0,y1,x0,x1."
+            )
+        if any(p < 0 for p in parts):
+            raise argparse.ArgumentTypeError(
+                f"--crop values must be >= 0, got y0,y1,x0,x1 = {parts}."
+            )
+        if parts[1] <= parts[0] or parts[3] <= parts[2]:
+            raise argparse.ArgumentTypeError(
+                f"--crop stops must exceed starts (y0,y1,x0,x1), got {parts}."
+            )
+        return ((parts[0], parts[1]), (parts[2], parts[3]))
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"--crop size must be >= 1, got {n}.")
+    return n
+
+
+def apply_crop(data: np.ndarray, crop) -> np.ndarray:
+    """Crop the first two axes of ``data`` per :func:`crop_box`."""
+    data = np.asarray(data)
+    if data.ndim < 2:
+        raise ValueError(
+            f"apply_crop needs an array with at least 2 axes, got shape {data.shape}."
+        )
+    (y0, y1), (x0, x1) = crop_box(crop, data.shape[0], data.shape[1])
+    return np.ascontiguousarray(data[y0:y1, x0:x1])
+
+
 def as_cube(data) -> tuple[np.ndarray, bool]:
     """Return ``(data3, was_2d)`` with ``data3`` of shape ``(H, W, C)``."""
     arr = np.asarray(data)
@@ -365,33 +436,68 @@ def as_cube(data) -> tuple[np.ndarray, bool]:
     )
 
 
+def _as_bool_mask(value, name: str = "mask") -> np.ndarray:
+    """Return ``value`` as a boolean array, rejecting non-boolean dtypes.
+
+    Boolean and integer (0/1-style) arrays are accepted; float/complex/
+    string/object dtypes raise ``TypeError`` instead of being coerced
+    via ``astype(bool)`` (which would silently map NaN and 0.5 to True).
+    """
+    arr = np.asarray(value)
+    if arr.dtype == bool:
+        return arr
+    if arr.dtype.kind in "iu":
+        return arr.astype(bool)
+    raise TypeError(
+        f"{name} must be a boolean (or integer 0/1) array, got dtype {arr.dtype}."
+    )
+
+
 def as_mask(mask, data_shape: tuple[int, int, int], data=None) -> np.ndarray:
     """Normalise an observation mask to ``data_shape`` boolean.
 
     ``None`` means "every finite entry is observed" (zeros count as
-    measured).  A 2-D mask is broadcast over channels.
+    measured).  A 2-D mask (or a singleton-channel ``(H, W, 1)`` mask)
+    is broadcast over channels.  When ``data``
+    is given, non-finite entries are *never* observed, even if an
+    explicit mask marks them observed — matching ``partial_fit`` /
+    ``sparse_code``, where such entries are treated as unobserved
+    rather than as observed zeros.
     """
+    data_arr = None
+    if data is not None:
+        data_arr = np.asarray(data)
+        if data_arr.dtype.kind == "c":
+            raise TypeError(
+                f"data must be real-valued, got complex dtype {data_arr.dtype}."
+            )
     if mask is None:
-        if data is None:
+        if data_arr is None:
             raise ValueError("data is required when mask is None.")
-        return np.isfinite(np.asarray(data))
-    m = np.asarray(mask)
-    if m.dtype != bool:
-        m = m.astype(bool)
+        return np.isfinite(data_arr)
+    m = _as_bool_mask(mask)
     if m.ndim == 2 and m.shape == data_shape[:2]:
-        return np.broadcast_to(m[:, :, np.newaxis], data_shape).copy()
-    if m.shape != data_shape:
+        m = np.broadcast_to(m[:, :, np.newaxis], data_shape).copy()
+    elif m.ndim == 3 and m.shape == data_shape[:2] + (1,):
+        # Singleton-channel spatial mask, e.g. loaded from a
+        # grayscale image/mask file as (H, W, 1).
+        m = np.broadcast_to(m, data_shape).copy()
+    elif m.shape != data_shape:
         raise ValueError(
             f"mask shape {m.shape} does not match data shape {data_shape} "
             "(a 2-D (H, W) spatial mask is also accepted)."
         )
+    if data_arr is not None:
+        m = m & np.isfinite(data_arr)
     return m
 
 
 __all__ = [
     "PatchGrid",
+    "apply_crop",
     "as_cube",
     "as_mask",
+    "crop_arg",
     "crop_box",
     "fold_patches",
     "patch_origins",

@@ -60,7 +60,7 @@ from .elements import (
 )
 from .io import h5oina_info, load_h5oina, load_h5oina_electron_image, load_image
 from .model import BPFAEM
-from .patches import crop_box
+from .patches import _as_float64, _as_int, apply_crop, crop_arg, crop_box
 
 __all__ = [
     "DEFAULT_FRACTIONS",
@@ -82,6 +82,15 @@ DEFAULT_FRACTIONS = (0.02, 0.05, 0.10, 0.20, 0.30)
 _DEFAULT_ELEMENTS = ["C", "O", "Si", "Al"]
 
 
+def _fmt_fraction(fraction: float) -> str:
+    """Observed fraction as a percent label (``0.001 -> '0.1%'``).
+
+    ``f"{f:.0%}"`` renders tiny fractions as ``0%`` and makes close
+    fractions (0.099 vs 0.1) indistinguishable in figure panels.
+    """
+    return f"{100.0 * float(fraction):.3g}%"
+
+
 # ---------------------------------------------------------------------------
 # Metrics (NumPy/SciPy only)
 # ---------------------------------------------------------------------------
@@ -95,8 +104,8 @@ def psnr(reference, estimate, data_range=None) -> float:
     matching the rest of this repository.  Returns ``inf`` for an exact
     match and ``nan`` for an empty input.
     """
-    ref = np.asarray(reference, dtype=np.float64)
-    est = np.asarray(estimate, dtype=np.float64)
+    ref = _as_float64(reference, "reference")
+    est = _as_float64(estimate, "estimate")
     if ref.shape != est.shape:
         raise ValueError(f"shape mismatch: reference {ref.shape} vs estimate {est.shape}.")
     if ref.size == 0:
@@ -107,6 +116,10 @@ def psnr(reference, estimate, data_range=None) -> float:
     if data_range is None:
         peak = float(np.ptp(ref)) or 1.0
     else:
+        if isinstance(data_range, (bool, np.bool_)):
+            raise ValueError(
+                f"data_range must be positive and finite, got {data_range!r}."
+            )
         peak = float(data_range)
         if not np.isfinite(peak) or peak <= 0:
             raise ValueError(f"data_range must be positive and finite, got {data_range!r}.")
@@ -144,12 +157,24 @@ def ssim(reference, estimate, data_range=None) -> float:
     ``data_range`` (its reference peak-to-peak range) unless a scalar
     ``data_range`` is given.  Returns 1.0 for an exact match.
     """
-    ref = np.asarray(reference, dtype=np.float64)
-    est = np.asarray(estimate, dtype=np.float64)
+    ref = _as_float64(reference, "reference")
+    est = _as_float64(estimate, "estimate")
     if ref.shape != est.shape:
         raise ValueError(f"shape mismatch: reference {ref.shape} vs estimate {est.shape}.")
     if ref.size == 0:
         return float("nan")
+    if data_range is not None:
+        # Match psnr(): an explicit non-positive/non-finite range is
+        # an error, not a silent 0.0/1.0 from _ssim_2d's guard.
+        if isinstance(data_range, (bool, np.bool_)):
+            raise ValueError(
+                f"data_range must be positive and finite, got {data_range!r}."
+            )
+        dr_given = float(data_range)
+        if not np.isfinite(dr_given) or dr_given <= 0:
+            raise ValueError(
+                f"data_range must be positive and finite, got {data_range!r}."
+            )
     if ref.ndim == 2:
         dr = float(data_range) if data_range is not None else float(np.ptp(ref)) or 1.0
         return _ssim_2d(ref, est, dr)
@@ -167,11 +192,15 @@ def ssim(reference, estimate, data_range=None) -> float:
 # ---------------------------------------------------------------------------
 
 def _exact_spatial_mask(h: int, w: int, fraction: float, rng) -> np.ndarray:
-    """(H, W) mask with exactly ``round(fraction * H * W)`` observed pixels."""
+    """(H, W) mask with ``round(fraction * H * W)`` observed pixels.
+
+    The count is at least 1 (for ``fraction > 0``): on small images a
+    tiny fraction would otherwise round to an all-unobserved mask,
+    which makes any downstream fit/sweep degenerate.
+    """
     mask = np.zeros(h * w, dtype=bool)
-    k = round(fraction * h * w)
-    if k > 0:
-        mask[rng.permutation(h * w)[:k]] = True
+    k = min(h * w, max(1, round(fraction * h * w)))
+    mask[rng.permutation(h * w)[:k]] = True
     return mask.reshape(h, w)
 
 
@@ -189,9 +218,11 @@ def make_random_mask(shape, fraction: float, mode: str = "spatial", rng=None) ->
 
     ``rng`` may be an int seed, ``SeedSequence``, or ``Generator``.
     """
-    shape = tuple(int(s) for s in shape)
+    shape = tuple(_as_int(s, "shape entry") for s in shape)
     if len(shape) not in (2, 3) or any(s < 1 for s in shape):
         raise ValueError(f"shape must be (H, W) or (H, W, C), got {shape}.")
+    if isinstance(fraction, (bool, np.bool_, str, bytes)):
+        raise TypeError(f"fraction must be a number, got {type(fraction).__name__}.")
     fraction = float(fraction)
     if not 0.0 < fraction <= 1.0:
         raise ValueError(f"fraction must be in (0, 1], got {fraction}.")
@@ -252,6 +283,7 @@ def run_sparse_sampling_sweep(
     seed: int = 0,
     per_channel_scale: bool = True,
     model_params: dict | None = None,
+    verbose: bool = True,
 ) -> list[FractionResult]:
     """Reconstruct ``data`` at each observed fraction with a fresh BPFA-EM.
 
@@ -266,15 +298,26 @@ def run_sparse_sampling_sweep(
     divided by its observed-entry RMS before fitting and the
     reconstruction is rescaled afterwards — otherwise one global RMS
     makes weak (e.g. tail/background) EDS channels negligible.
+    Set ``verbose=False`` to suppress the per-fraction progress line.
     """
-    raw = np.asarray(data)
+    raw = _as_float64(data, "data")
     if raw.ndim not in (2, 3):
         raise ValueError(f"data must be 2-D or 3-D, got shape {raw.shape}.")
     was_2d = raw.ndim == 2
-    data3 = raw.astype(np.float64)[:, :, None] if was_2d else raw.astype(np.float64)
+    data3 = raw[:, :, None] if was_2d else raw
     finite = np.isfinite(data3)
     data3 = np.where(finite, data3, 0.0)
-    fractions = sorted({float(f) for f in fractions})
+    if isinstance(fractions, (str, bytes)):
+        raise ValueError(
+            "fractions must be an iterable of numbers in (0, 1], "
+            f"got {fractions!r}."
+        )
+    try:
+        fractions = sorted({float(f) for f in fractions})
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "fractions must be an iterable of numbers in (0, 1]."
+        ) from exc
     if not fractions or any(not 0.0 < f <= 1.0 for f in fractions):
         raise ValueError(f"fractions must be non-empty values in (0, 1], got {fractions}.")
     params = dict(model_params or {})
@@ -285,6 +328,12 @@ def run_sparse_sampling_sweep(
         mask_ss, model_ss = fss.spawn(2)
         mask3 = make_random_mask(data3.shape, fraction, mask_mode, mask_ss)
         mask3 &= finite
+        if not mask3.any():
+            raise ValueError(
+                f"fraction {fraction} produced an empty observation mask "
+                f"for data shape {data3.shape} ({mask_mode} mode); "
+                "increase the fraction or image size."
+            )
         scale = _observed_channel_scale(data3, mask3) \
             if per_channel_scale and data3.shape[2] > 1 else None
         fit_data = data3 / scale[None, None, :] if scale is not None else data3
@@ -317,14 +366,15 @@ def run_sparse_sampling_sweep(
             active_atoms=int(np.count_nonzero(model.pi_mean_ > 1e-3))
             if model.pi_mean_ is not None else None,
         ))
-        print(
-            f"  {fraction:.0%} observed ({results[-1].observed_count:,}/"
-            f"{results[-1].total_count:,} entries, actual "
-            f"{results[-1].actual_fraction:.2%}): PSNR "
-            f"sparse={results[-1].psnr_sparse:.2f} dB -> reconstruction="
-            f"{results[-1].psnr_reconstruction:.2f} dB in {elapsed:.1f}s",
-            flush=True,
-        )
+        if verbose:
+            print(
+                f"  {_fmt_fraction(fraction)} observed ({results[-1].observed_count:,}/"
+                f"{results[-1].total_count:,} entries, actual "
+                f"{results[-1].actual_fraction:.2%}): PSNR "
+                f"sparse={results[-1].psnr_sparse:.2f} dB -> reconstruction="
+                f"{results[-1].psnr_reconstruction:.2f} dB in {elapsed:.1f}s",
+                flush=True,
+            )
     return results
 
 
@@ -336,10 +386,23 @@ def integrate_maps_from_cube(cube, windows: dict[str, list[int]]) -> dict[str, n
     cube = np.asarray(cube)
     if cube.ndim != 3:
         raise ValueError(f"cube must be 3-D (H, W, C), got shape {cube.shape}.")
+    n_channels = cube.shape[2]
     out = {}
     for el, idx in windows.items():
-        selected = cube[:, :, idx]
-        out[el] = selected.sum(axis=2) if selected.ndim == 3 else selected
+        # Normalise to a validated index list: negative indices would
+        # otherwise silently wrap to the last channel via NumPy.
+        if isinstance(idx, (int, np.integer, np.bool_)) or np.isscalar(idx):
+            indices = [_as_int(idx, f"window index for {el!r}")]
+        else:
+            indices = [_as_int(i, f"window index for {el!r}") for i in idx]
+        if not indices:
+            raise ValueError(f"window for {el!r} must contain at least one channel index.")
+        for i in indices:
+            if not 0 <= i < n_channels:
+                raise ValueError(
+                    f"window index {i} for {el!r} out of range [0, {n_channels})."
+                )
+        out[el] = cube[:, :, indices].sum(axis=2)
     return out
 
 
@@ -366,6 +429,21 @@ def _robust_vmax(data, q: float = 99.9) -> float:
     vals = arr[np.isfinite(arr)]
     vals = vals[vals > 0]
     return float(np.percentile(vals, q)) if vals.size else 1.0
+
+
+def _validate_figure_params(gamma, dpi):
+    """Validate shared figure parameters before importing matplotlib."""
+    if isinstance(gamma, (bool, np.bool_, str, bytes)):
+        raise TypeError(f"gamma must be a number, got {type(gamma).__name__}.")
+    gamma = float(gamma)
+    if not np.isfinite(gamma) or gamma <= 0:
+        raise ValueError(f"gamma must be positive and finite, got {gamma!r}.")
+    if isinstance(dpi, (bool, np.bool_, str, bytes)):
+        raise TypeError(f"dpi must be a number, got {type(dpi).__name__}.")
+    dpi = float(dpi)
+    if not np.isfinite(dpi) or dpi <= 0:
+        raise ValueError(f"dpi must be positive and finite, got {dpi!r}.")
+    return gamma, dpi
 
 
 def _require_matplotlib():
@@ -448,11 +526,23 @@ def make_image_figure(original, results, output_path, *, title: str,
             f"metrics must be parallel to results ({len(results)}), "
             f"got {len(metrics)} entries."
         )
+    gamma, dpi = _validate_figure_params(gamma, dpi)
+    original = np.asarray(original)
+    if original.ndim not in (2, 3):
+        raise ValueError(
+            f"make_image_figure expects a 2-D or 3-D image, got shape {original.shape}."
+        )
+    for i, r in enumerate(results):
+        for attr in ("sparse", "reconstruction"):
+            arr = np.asarray(getattr(r, attr))
+            if arr.shape != original.shape:
+                raise ValueError(
+                    f"results[{i}].{attr} shape {arr.shape} does not match "
+                    f"original shape {original.shape}."
+                )
     _require_matplotlib()
     import matplotlib.pyplot as plt
     from matplotlib.colors import PowerNorm
-
-    original = np.asarray(original)
     is_color = original.ndim == 3
     lo, hi = _display_range(original)
     if metrics is None:
@@ -469,8 +559,8 @@ def make_image_figure(original, results, output_path, *, title: str,
     for row, (r, m) in enumerate(zip(results, metrics)):
         panels = [
             ("Original" if row == 0 else "", original),
-            (f"{r.fraction:.0%} sparse sample\n{_fmt_metrics(m['psnr_sparse'], m['ssim_sparse'])}", r.sparse),
-            (f"{r.fraction:.0%} reconstruction\n{_fmt_metrics(m['psnr_reconstruction'], m['ssim_reconstruction'])}", r.reconstruction),
+            (f"{_fmt_fraction(r.fraction)} sparse sample\n{_fmt_metrics(m['psnr_sparse'], m['ssim_sparse'])}", r.sparse),
+            (f"{_fmt_fraction(r.fraction)} reconstruction\n{_fmt_metrics(m['psnr_reconstruction'], m['ssim_reconstruction'])}", r.reconstruction),
         ]
         for col, (ptitle, img) in enumerate(panels):
             ax = axes[row][col]
@@ -512,6 +602,10 @@ def make_eds_figure(orig_maps, per_fraction, elements, output_path, *,
     from matplotlib.colors import PowerNorm
 
     elements = list(elements)
+    if not elements:
+        raise ValueError(
+            "make_eds_figure requires at least one element (got empty elements)."
+        )
     element_labels = element_labels or {el: el for el in elements}
     has_electron = electron_image is not None and np.asarray(electron_image).size > 0
     n_block_rows = 1 + 2 * len(per_fraction)  # Original + (Sparse, Rec) each
@@ -597,59 +691,9 @@ def make_eds_figure(orig_maps, per_fraction, elements, output_path, *,
 # Input loading helpers
 # ---------------------------------------------------------------------------
 
-def crop_arg(text):
-    """``--crop`` value: int square size (>= 1), or ``y0,y1,x0,x1``.
-
-    Bounds are dimension-independent here (clipping to the actual
-    image happens in :func:`bpfa_em.patches.crop_box`); negative
-    values and empty/inverted ranges are rejected at parse time.
-    """
-    if text is None:
-        return None
-    if isinstance(text, bool):
-        raise argparse.ArgumentTypeError(
-            "--crop must be an int (square top-left) or y0,y1,x0,x1."
-        )
-    if isinstance(text, (int, np.integer)):
-        n = int(text)
-        if n < 1:
-            raise argparse.ArgumentTypeError(f"--crop size must be >= 1, got {n}.")
-        return n
-    try:
-        n = int(text)
-    except (TypeError, ValueError):
-        try:
-            parts = [int(v) for v in str(text).split(",")]
-        except ValueError:
-            raise argparse.ArgumentTypeError(
-                "--crop must be an int (square top-left) or y0,y1,x0,x1."
-            ) from None
-        if len(parts) != 4:
-            raise argparse.ArgumentTypeError(
-                "--crop must be an int (square top-left) or y0,y1,x0,x1."
-            )
-        if any(p < 0 for p in parts):
-            raise argparse.ArgumentTypeError(
-                f"--crop values must be >= 0, got y0,y1,x0,x1 = {parts}."
-            )
-        if parts[1] <= parts[0] or parts[3] <= parts[2]:
-            raise argparse.ArgumentTypeError(
-                f"--crop stops must exceed starts (y0,y1,x0,x1), got {parts}."
-            )
-        return ((parts[0], parts[1]), (parts[2], parts[3]))
-    if n < 1:
-        raise argparse.ArgumentTypeError(f"--crop size must be >= 1, got {n}.")
-    return n
-
-
-def _crop_box(crop, ny: int, nx: int):
-    # Delegates to the shared validation in patches.crop_box.
-    return crop_box(crop, ny, nx)
-
-
-def _apply_crop(data: np.ndarray, crop) -> np.ndarray:
-    (y0, y1), (x0, x1) = _crop_box(crop, data.shape[0], data.shape[1])
-    return np.ascontiguousarray(data[y0:y1, x0:x1])
+# crop_arg / apply_crop live in patches.py (next to crop_box) and are
+# imported above; crop_arg remains available as
+# bpfa_em.sparse_compare.crop_arg for backwards compatibility.
 
 
 def _crop_electron_like(electron, full_shape, crop):
@@ -658,7 +702,7 @@ def _crop_electron_like(electron, full_shape, crop):
         return electron
     electron = np.asarray(electron)
     ny, nx = full_shape
-    (y0, y1), (x0, x1) = _crop_box(crop, ny, nx)
+    (y0, y1), (x0, x1) = crop_box(crop, ny, nx)
     sy = electron.shape[0] / max(1, ny)
     sx = electron.shape[1] / max(1, nx)
     ey0, ey1 = round(y0 * sy), round(y1 * sy)
@@ -859,6 +903,10 @@ def run(args, parser=None) -> int:
                        or args.half_width is not None):
         _error("--elements/--no-electron-panel/--half-width are only valid "
                "for .h5oina input")
+    if not is_eds and args.slice != "1":
+        _error("--slice is only valid for .h5oina input")
+    if is_eds and args.page != 0:
+        _error("--page is only valid for image input")
 
     cube = None
     electron = None
@@ -872,7 +920,9 @@ def run(args, parser=None) -> int:
                            half_width_kev=half_width, crop=args.crop,
                            slice_name=args.slice)
         data = cube.data
-        windows = cube.element_windows(elements)
+        # The integration windows must use the same half-width as the
+        # extraction above, not element_windows' 0.05 keV default.
+        windows = cube.element_windows(elements, half_width_kev=half_width)
         symbols = list(windows)
         if not args.no_electron_panel:
             try:
@@ -890,7 +940,7 @@ def run(args, parser=None) -> int:
               f"electron={'yes' if electron is not None else 'none'}", flush=True)
     else:
         print(f"loading image {input_path} ...", flush=True)
-        data = _apply_crop(load_image(input_path, page=args.page), args.crop)
+        data = apply_crop(load_image(input_path, page=args.page), args.crop)
         print(f"image {data.shape}", flush=True)
 
     if params["patch_size"] > min(data.shape[0], data.shape[1]):
@@ -922,7 +972,7 @@ def run(args, parser=None) -> int:
     arrays: dict = {}
 
     if is_eds:
-        orig_maps = cube.integrate_maps(elements)
+        orig_maps = cube.integrate_maps(elements, half_width_kev=half_width)
         labels = {el: _element_label(next(t for t in elements
                                            if parse_element_token(t)[0] == el))
                   for el in symbols}
@@ -964,8 +1014,10 @@ def run(args, parser=None) -> int:
             })
             if args.save_arrays:
                 for el in symbols:
-                    arrays[f"sparse_{r.fraction:.2f}_{el}"] = sparse_maps[el]
-                    arrays[f"rec_{r.fraction:.2f}_{el}"] = rec_maps[el]
+                    # :g (not :.2f) so close fractions (0.099 vs 0.10,
+                    # 0.001 vs 0.002) do not collide on the same key.
+                    arrays[f"sparse_{r.fraction:g}_{el}"] = sparse_maps[el]
+                    arrays[f"rec_{r.fraction:g}_{el}"] = rec_maps[el]
         if args.save_arrays:
             for el in symbols:
                 arrays[f"orig_{el}"] = orig_maps[el]
@@ -1003,7 +1055,7 @@ def run(args, parser=None) -> int:
                 "channel_scale": r.channel_scale, **m,
             })
             if args.save_arrays:
-                key = f"{r.fraction:.2f}"
+                key = f"{r.fraction:g}"
                 arrays[f"sparse_{key}"] = r.sparse
                 arrays[f"rec_{key}"] = r.reconstruction
                 arrays[f"mask_{key}"] = r.mask

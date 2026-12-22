@@ -81,6 +81,26 @@ def test_png_roundtrip(tmp_path):
     assert loaded_rgb.shape == (16, 20, 3)
 
 
+def test_load_image_page_type_validation(tmp_path):
+    # page must be a real int: floats/strings/bools are rejected
+    # with TypeError instead of misleading out-of-range errors.
+    p = tmp_path / "a.npy"
+    np.save(p, np.zeros((8, 8), dtype=np.float32))
+    for bad in (1.5, "1", True):
+        with pytest.raises(TypeError):
+            load_image(p, page=bad)
+
+
+def test_normalise_channels_rejects_floats():
+    from bpfa_em.io import _normalise_channels
+
+    with pytest.raises(TypeError):
+        _normalise_channels([1.9], 10)
+    with pytest.raises(TypeError):
+        _normalise_channels([True], 10)
+    assert _normalise_channels([3, 1], 10) == [1, 3]
+
+
 def test_tiff_roundtrip(tmp_path):
     tifffile = pytest.importorskip("tifffile")
     arr = (np.arange(16 * 20) % 60000).astype(np.uint16).reshape(16, 20)

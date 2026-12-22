@@ -1,6 +1,12 @@
 import numpy as np
 import pytest
-from bpfa_em.patches import PatchGrid, fold_patches, patch_origins, unwrap_batch
+from bpfa_em.patches import (
+    PatchGrid,
+    as_mask,
+    fold_patches,
+    patch_origins,
+    unwrap_batch,
+)
 
 
 def test_patch_origins_appends_last():
@@ -66,3 +72,28 @@ def test_grid_validation():
     grid = PatchGrid(shape=(8, 9), patch_size=4, step=1)
     assert grid.n_patches == 5 * 6
     assert grid.patch_len == 16
+
+
+def test_as_mask_rejects_float_and_unobserves_nonfinite():
+    data = np.array([[[np.nan], [1.0]]])
+    # Explicit True on a NaN entry becomes unobserved (never observed).
+    m = as_mask(np.array([[True, True]]), (1, 2, 1), data)
+    assert m.tolist() == [[[False], [True]]]
+    # Float masks are rejected instead of astype(bool) coercion
+    # (NaN -> True, 0.5 -> True).
+    with pytest.raises(TypeError):
+        as_mask(np.array([[0.5, 0.0]]), (1, 2, 1), data)
+    with pytest.raises(TypeError):
+        as_mask(np.array([[np.nan, 0.0]]), (1, 2, 1), data)
+    # Integer 0/1 masks still work.
+    m_int = as_mask(np.array([[1, 0]], dtype=np.uint8), (1, 2, 1), data)
+    assert m_int.tolist() == [[[False], [False]]]
+
+
+def test_origins_properties_return_copies():
+    # PatchGrid is frozen; mutating a returned origins array must not
+    # corrupt the grid.
+    grid = PatchGrid(shape=(8, 8), patch_size=4, step=2)
+    before = grid.all_origins()[0].copy()
+    grid.origins_y[0] = 999
+    np.testing.assert_array_equal(grid.all_origins()[0], before)

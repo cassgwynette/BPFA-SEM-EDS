@@ -43,7 +43,7 @@ streaming, patch batch by patch batch, with `partial_fit`.
 | `BPFA-EM/bpfa_em/sparse_compare.py` | Sparse-sampling sweep at several observed fractions: `run_sparse_sampling_sweep`, `make_random_mask`, `psnr`/`ssim`, Original/Sparse/Reconstruction figures |
 | `BPFA-EM/bpfa_em/cli.py`, `__main__.py` | `bpfa-em` command line: `info`, `extract`, `reconstruct`, `sparse-compare` |
 | `BPFA-EM/examples/` | `demo.py` (synthetic image + cube, no external data) and `sparse_sampling_comparison.py` (standalone wrapper for the sweep) |
-| `BPFA-EM/tests/` | pytest suite, 61 tests (see Tests below); synthetic `.h5oina` writer included, no real data files needed |
+| `BPFA-EM/tests/` | pytest suite, 83 tests (see Tests below); synthetic `.h5oina` writer included, no real data files needed |
 | `BPFA-EM/pyproject.toml` | Package metadata: core deps `numpy`, `scipy`, `h5py`; extras `images` (Pillow, tifffile, matplotlib) and `dev` (pytest); `bpfa-em` entry point |
 | `README.md` (this file) | The repository's only README: package documentation — algorithm, installation, usage, parameters, tests, limitations, references |
 | `pyproject.toml`, `uv.lock`, `src/compressed_imaging/` | uv workspace root: legacy HyperSpy/PyTorch-XPU environment plus the `bpfa-em` workspace member from `BPFA-EM/` (the `src/compressed_imaging/` stub is a leftover `uv init` scaffold that must stay tracked so the root distribution builds; pip users don't need any of this) |
@@ -137,7 +137,10 @@ docstring for derivations):
   reduce exactly to Sertoglu's equations.
 - Precisions `γ_d, γ_w, γ_ε` are fixed by default (Sertoglu fixes
   `σ²` externally); `update_precisions=True` adds complete-data
-  M-step estimates blended by `ρ_t`.
+  M-step estimates log-blended by `ρ_t`: `σ²` from the expected
+  observed residual, `γ_w` from active weights only, and `γ_d` from
+  the stored dictionary (frozen while dictionary columns are
+  normalised, where it would be redundant).
 - Data are internally scaled by their observed RMS, so `sigma` and
   the precisions are dimensionless (in RMS units). The learned
   `dictionary_` is in scaled units; reconstructions are returned in
@@ -264,7 +267,7 @@ reconstructions are returned in the input's units.
 
 ## Tests and examples
 
-The tracked test suite lives in `BPFA-EM/tests/` (61 tests). Run it with
+The tracked test suite lives in `BPFA-EM/tests/` (83 tests). Run it with
 the `dev` extra installed (the `images` extra too, for the figure/PNG/
 TIFF tests; optional-dependency tests skip cleanly when Pillow/tifffile/
 scikit-image are absent):
@@ -275,7 +278,7 @@ cd BPFA-EM && uv run pytest -q      # same workspace env, from BPFA-EM/
 
 cd BPFA-EM
 pip install -e '.[images,dev]'
-python -m pytest tests/ -q          # full suite (61 passed)
+python -m pytest tests/ -q          # full suite (83 passed)
 python -m pytest tests/test_sparse_compare.py -q   # one file
 python -m pytest tests/ -k ssim -q                 # subset by keyword
 # or, with this repository's pre-existing root venv:
@@ -284,13 +287,13 @@ python -m pytest tests/ -k ssim -q                 # subset by keyword
 
 | File | Tests | Covers |
 |---|---|---|
-| `test_patches.py` | 5 | Patch origins (incl. appended last origin, step ≤ patch), unwrap→fold round-trip, index/origin validation, grid/step validation |
+| `test_patches.py` | 7 | Patch origins (incl. appended last origin, step ≤ patch), unwrap→fold round-trip, index/origin validation, grid/step validation, mask dtype/non-finite handling, origins-copy isolation |
 | `test_sparse_coding.py` | 4 | Selective E-step vs brute-force Eq. 12 evaluation (first picks, batch vs single patch, empty patch/support cap), dictionary proposal vs Eq. 15 for full masks |
-| `test_model.py` | 10 | Image/cube inpainting beats masked baseline, streaming `partial_fit`, constant schedule/`pi0`, precision updates, parameter validation, supplied-dictionary/non-finite-mask coding, patch-geometry mutation, zero-epoch handling |
-| `test_io.py` | 6 | `.npy`/`.npz` loading (incl. multi-channel cubes), multi-page TIFF page selection and `page` validation, PNG and (16-bit) TIFF round-trips |
-| `test_h5oina.py` | 16 | Synthetic `.h5oina` files: header info, element/channel extraction (incl. K+L line-family unions, centre energies, exact-edge channel windows), crop validation/clipping, slice lookup errors, Spectrum-required guard, electron image (incl. transposed 2-D storage), Window-Integral-only files (incl. duplicate K/L maps per element, empty-file guard, `None` channel-total metadata) |
-| `test_sparse_compare.py` | 13 | PSNR/SSIM (incl. cross-check vs scikit-image when available), exact spatial masks, sweep shapes/sparse samples, cube map integration, electron cropping, crop parsing and plain-fraction (`0.1` = 10%) `--fractions`, figure guards, CLI figure+JSON for an image and for an EDS cube |
-| `test_cli.py` | 7 | top-level `--help`, `info`/`reconstruct` on an image (incl. `--crop` on images, rejection of EDS-only flags there, fail-fast parameter validation, `.npy` metadata-drop warning), `extract` on an image and on a `.h5oina` |
+| `test_model.py` | 18 | Image/cube inpainting beats masked baseline, streaming `partial_fit`, constant schedule/`pi0`, precision updates (incl. known-truth recovery and `gamma_d` freezing under normalisation), parameter validation, supplied-dictionary/non-finite-mask coding, patch-geometry mutation, zero-epoch handling, NaN-mask equivalence in `fit`, first-batch scale with NaNs, empty-batch state safety, non-finite dictionary/Beta rejection, stored-total validation |
+| `test_io.py` | 8 | `.npy`/`.npz` loading (incl. multi-channel cubes), multi-page TIFF page selection and `page` validation (incl. page/channel *type* validation), PNG and (16-bit) TIFF round-trips |
+| `test_h5oina.py` | 19 | Synthetic `.h5oina` files: header info, element/channel extraction (incl. K+L line-family unions, centre energies, exact-edge channel windows), crop validation/clipping, slice lookup errors, Spectrum-required guard, electron image (incl. transposed 2-D storage), Window-Integral-only files (incl. duplicate K/L maps per element, empty-file guard, `None` channel-total metadata), empty-selection guards, bare-string element tokens, line-family validation, missing-calibration guard |
+| `test_sparse_compare.py` | 18 | PSNR/SSIM (incl. cross-check vs scikit-image when available, `data_range` validation), exact spatial masks (incl. tiny-fraction minimum), sweep shapes/sparse samples, cube map integration, electron cropping, crop parsing and plain-fraction (`0.1` = 10%) `--fractions`, figure guards (incl. empty EDS elements), CLI figure+JSON for an image and for an EDS cube, `--half-width` applied to integration windows, distinct saved-array keys for close fractions |
+| `test_cli.py` | 9 | top-level `--help`, `info`/`reconstruct` on an image (incl. `--crop` on images, rejection of EDS-only flags there, fail-fast parameter validation, patch-larger-than-image parser error, `.npy` metadata-drop warning), `extract` on an image and on a `.h5oina`, `--slice`/`--page` wrong-input rejection |
 
 Examples (no external data needed):
 

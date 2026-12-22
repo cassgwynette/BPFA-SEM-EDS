@@ -37,21 +37,7 @@ from .elements import (
     line_family_from_line,
     parse_element_token,
 )
-from .patches import crop_box
-
-__all__ = [
-    "EDSCube",
-    "h5oina_info",
-    "load_data",
-    "load_h5oina",
-    "load_h5oina_electron_image",
-    "load_image",
-]
-
-_IMAGE_SUFFIXES = {
-    ".tif", ".tiff", ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp",
-    ".pgm", ".ppm", ".pnm",
-}
+from .patches import _as_int, crop_box
 
 
 def _require_h5py():
@@ -94,6 +80,8 @@ def _find_eds_group(h5file, h5py, slice_name: str = "1"):
     used, preserving the historical convenience for files whose only
     slice is named differently.
     """
+    # HDF5 group names are strings; accept slice_name=1 for "1".
+    slice_name = str(slice_name)
     if slice_name not in h5file:
         candidates: list[str] = []
         if "Index" in h5file:
@@ -238,6 +226,29 @@ class EDSCube:
     # cubes that don't record line labels.
     window_lines: list | None = None
 
+    def __post_init__(self):
+        # Fail at construction on hand-built cubes whose parallel
+        # metadata cannot describe the data (instead of failing
+        # obscurely later in element_windows/integrate_maps).
+        data = np.asarray(self.data)
+        if data.ndim != 3:
+            raise ValueError(
+                f"EDSCube data must be 3-D (Y, X, E), got shape {data.shape}."
+            )
+        self.data = data
+        n_channels = data.shape[2]
+        for name, values in (
+            ("channel_indices", self.channel_indices),
+            ("energies_kev", self.energies_kev),
+            ("window_elements", self.window_elements),
+            ("window_lines", self.window_lines),
+        ):
+            if values is not None and len(values) != n_channels:
+                raise ValueError(
+                    f"EDSCube {name} has length {len(values)} but data has "
+                    f"{n_channels} channels."
+                )
+
     @property
     def shape(self) -> tuple[int, int, int]:
         return tuple(self.data.shape)  # type: ignore[return-value]
@@ -248,10 +259,16 @@ class EDSCube:
         For window-integral cubes this is the position(s) of the
         element's map channel(s): all of them when no line family is
         given, or only those of the requested family (``"Fe:L"``)
-        when one is.  For extracted spectrum cubes it intersects the
-        requested energy windows with ``channel_indices``.
+        when one is — except that a map whose line family is *unknown*
+        (no/incapable line label) cannot be ruled out and is included
+        even for a family request (best-effort, matching
+        :func:`load_h5oina` selection).  For extracted spectrum cubes
+        it intersects the requested energy windows with
+        ``channel_indices``.
         """
-        tokens = list(tokens)
+        tokens = [tokens] if isinstance(tokens, str) else list(tokens)
+        if not tokens:
+            raise ValueError("tokens must contain at least one element token.")
         if self.window_elements is not None:
             out: dict[str, list[int]] = {}
             lines = self.window_lines or []
@@ -281,7 +298,8 @@ class EDSCube:
                 # bare "Fe" token plus "Fe:L") instead of overwriting.
                 out[symbol] = sorted(set(out.get(symbol, [])) | set(positions))
             return out
-        if self.channel_indices is None or self.channel_width_kev is None:
+        if (self.channel_indices is None or self.channel_width_kev is None
+                or self.start_kev is None):
             raise ValueError("this cube has no spectrum channel mapping.")
         n_global = int(self.channel_indices.max()) + 1 if self.channel_indices.size else 0
         # n_global is a lower bound only if the last channel was kept;
@@ -317,9 +335,9 @@ def _normalise_channels(channels, n_channels: int) -> list[int]:
     if isinstance(channels, slice):
         return list(range(*channels.indices(n_channels)))
     if isinstance(channels, (int, np.integer)):
-        chans = [int(channels)]
+        chans = [_as_int(channels, "channel")]
     else:
-        chans = [int(c) for c in channels]
+        chans = [_as_int(c, "channel") for c in channels]
     for c in chans:
         if not 0 <= c < n_channels:
             raise ValueError(f"channel {c} out of range [0, {n_channels}).")
@@ -368,6 +386,12 @@ def load_h5oina(
         raise FileNotFoundError(f".h5oina file not found: {path}")
     if channels is not None and elements is not None:
         raise ValueError("give either channels= or elements=, not both.")
+    if isinstance(elements, str):
+        elements = [elements]
+    if elements is not None:
+        elements = list(elements)
+        if not elements:
+            raise ValueError("elements must contain at least one element token.")
     h5py = _require_h5py()
     with h5py.File(path, "r") as f:
         resolved_slice, eds_grp = _find_eds_group(f, h5py, slice_name)
@@ -476,6 +500,15 @@ def load_h5oina(
                 f"Spectrum dataset {spec_ds.name} must be (n_pixels, n_channels), "
                 f"got shape {spec_ds.shape}; flatten/average extra axes first."
             )
+        # The channels= path never calls channel_windows, so a zero/
+        # negative/non-finite Channel Width (or NaN Start Channel)
+        # would otherwise silently produce nonsense centre energies.
+        if not (np.isfinite(start_ev) and np.isfinite(width_ev) and width_ev > 0):
+            raise ValueError(
+                "invalid Spectrum calibration in header: "
+                f"Start Channel={start_ev!r} eV, Channel Width={width_ev!r} eV "
+                "(both must be finite and width > 0)."
+            )
         n_chan = int(spec_ds.shape[1])
         if elements is not None:
             global_windows = channel_windows(
@@ -491,6 +524,11 @@ def load_h5oina(
                 f"{path.name} contains a full Spectrum cube "
                 f"({ny}x{nx}x{n_chan}); refusing to load it wholesale. "
                 "Pass elements=[...] (energy windows) or channels=[...]/slice."
+            )
+        if not global_chans:
+            raise ValueError(
+                "empty channel selection: pass at least one channel "
+                "or element token."
             )
         meta["number_channels"] = n_chan
         meta["spectrum_dataset"] = spec_ds.name
@@ -606,7 +644,10 @@ def h5oina_info(path, *, slice_name: str = "1") -> dict:
             "n_pixels": nx * ny,
             "start_channel_eV": float(_scalar(hdr.get("Start Channel"), 0.0)),
             "channel_width_eV": float(_scalar(hdr.get("Channel Width"), 10.0)),
-            "number_channels": int(_scalar(hdr.get("Number Channels"), 0)) or (int(spec.shape[1]) if spec is not None else None),
+            # The Spectrum dataset shape is authoritative when present
+            # (the header value can disagree in corrupt/edited files).
+            "number_channels": (int(spec.shape[1]) if spec is not None
+                                else int(_scalar(hdr.get("Number Channels"), 0)) or None),
             "spectrum_dataset": spec.name if spec is not None else None,
             "spectrum_shape": tuple(spec.shape) if spec is not None else None,
             "spectrum_dtype": str(spec.dtype) if spec is not None else None,
@@ -625,20 +666,29 @@ def _as_image_array(arr: np.ndarray, page: int = 0, *, axis0_is_pages: bool = Fa
 
     A 3-D array is interpreted as an image/cube ``(H, W, C)`` and
     returned with *all* channels kept (any ``C``, including 2 or 4+),
-    except a singleton trailing channel which is dropped.  Only when
-    ``axis0_is_pages`` is set (multi-page TIFF data read via tifffile,
-    which returns the whole stack at once) is axis 0 treated as pages
-    and ``page`` used to select one frame.  Callers that have already
-    selected a frame (Pillow ``seek``) must pass ``axis0_is_pages=False``.
+    except a singleton trailing channel which is dropped.  A 4-D
+    array can only be a page stack ``(pages, H, W, C)``, so axis 0 is
+    always treated as pages there (``page=0`` selects the first
+    frame instead of erroring).  For 3-D arrays axis 0 is treated as
+    pages only when ``axis0_is_pages`` is set (multi-page TIFF data
+    read via tifffile, which returns the whole stack at once; the
+    caller decides from the TIFF series axes, since a stack and a
+    colour image are both 3-D).  Callers that have already selected
+    a frame (Pillow ``seek``) must pass ``axis0_is_pages=False``.
     """
     arr = np.asarray(arr)
-    while arr.ndim > 3:
-        squeezed = np.squeeze(arr)
-        if squeezed.ndim == arr.ndim:
-            break
-        arr = squeezed
+    if arr.dtype.kind == "c":
+        raise ValueError(
+            f"expected a real-valued image, got complex dtype {arr.dtype}."
+        )
+    # Drop redundant trailing singleton axes only, while >3-D remains
+    # ((H, W, 1, 1) -> (H, W, 1), dropped below).  A generic squeeze
+    # would also remove singleton *spatial* axes (e.g. (pages, 1, W, C)
+    # -> (pages, W, C)), silently scrambling 1-row page stacks.
+    while arr.ndim > 3 and arr.shape[-1] == 1 and arr.shape[-2] == 1:
+        arr = arr[..., 0]
     selected_page = False
-    if axis0_is_pages and arr.ndim in (3, 4):
+    if arr.ndim == 4 or (axis0_is_pages and arr.ndim == 3):
         if not 0 <= page < arr.shape[0]:
             raise ValueError(
                 f"page {page} out of range for stack with {arr.shape[0]} pages."
@@ -665,11 +715,13 @@ def load_image(path, *, page: int = 0) -> np.ndarray:
     ``.npy``/``.npz`` arrays are returned as stored — ``(H, W)`` or
     ``(H, W, C)`` with any channel count ``C`` (e.g. an extracted EDS
     cube fed back in) — except that a nonzero ``page`` selects along
-    axis 0 for stacked arrays.  For multi-page TIFFs, ``page``
+    axis 0 for stacked arrays, and a 4-D ``(pages, H, W, C)`` stack
+    always selects ``page`` along axis 0.  For multi-page TIFFs, ``page``
     selects the frame.  A negative ``page`` is rejected up front for
     every format (previously some formats silently ignored it or
     masked it behind a fallback-loader error).
     """
+    page = _as_int(page, "page")
     if page < 0:
         raise ValueError(f"page must be >= 0, got {page}.")
     path = Path(path)
@@ -719,7 +771,12 @@ def load_image(path, *, page: int = 0) -> np.ndarray:
             # Pillow already seeked to ``page`` above: this is a single
             # frame, never a stack.
             return _as_image_array(arr, page, axis0_is_pages=False)
-        except Exception as exc:  # noqa: BLE001 - fall back to tifffile below
+        except Exception as exc:  # fall back to tifffile below
+            # Our own page-range validation must not be masked behind
+            # the tifffile fallback (or its "not installed" error).
+            if isinstance(exc, ValueError) and "out of range for" in str(exc) \
+                    and str(exc).startswith(f"page {page}"):
+                raise
             pil_exc = exc
     try:
         import tifffile
@@ -730,13 +787,20 @@ def load_image(path, *, page: int = 0) -> np.ndarray:
             "`pip install 'bpfa-em[images]'`."
         ) from exc
     try:
-        arr = tifffile.imread(path)
+        with tifffile.TiffFile(path) as tif:
+            arr = tif.asarray()
+            axes = str(tif.series[0].axes) if tif.series else ""
     except Exception as exc:
         raise RuntimeError(
             f"could not load image {path} with Pillow ({pil_exc}) or tifffile ({exc})."
         ) from exc
-    # tifffile returns the whole stack at once: axis 0 is pages.
-    return _as_image_array(arr, page, axis0_is_pages=True)
+    # tifffile returns the whole stack at once, but a single-page
+    # colour TIFF is also 3-D (H, W, samples): treating axis 0 as
+    # pages unconditionally would return its first row.  The series
+    # axes say which: a leading 'T'/'Z' axis is the page/volume axis,
+    # a leading 'Y' is an ordinary image (colour stays (H, W, C)).
+    axis0_is_pages = bool(axes) and axes[0] in "TZ"
+    return _as_image_array(arr, page, axis0_is_pages=axis0_is_pages)
 
 
 def load_data(path, **kwargs):
@@ -758,7 +822,8 @@ def load_data(path, **kwargs):
             "window_elements": cube.window_elements,
         }
         return cube.data, info
-    page = int(kwargs.pop("page", 0))
+    # No int() coercion: load_image validates page via _as_int.
+    page = kwargs.pop("page", 0)
     if kwargs:
         raise TypeError(f"load_image got unexpected keyword(s): {sorted(kwargs)}")
     arr = load_image(path, page=page)

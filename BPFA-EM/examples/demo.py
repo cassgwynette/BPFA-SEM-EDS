@@ -8,9 +8,15 @@ No external data or downloads are needed.
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 import numpy as np
+
+# Allow running from a fresh clone without installing the package
+# (same accommodation as examples/sparse_sampling_comparison.py).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from bpfa_em import BPFAEM, psnr
 
 
